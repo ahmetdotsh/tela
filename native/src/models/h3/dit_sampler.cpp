@@ -540,6 +540,16 @@ struct StepCacheRunner {
                                             consec_skips, last_audio_rel_l1, cache_audio);
   }
 
+  void reset() noexcept {
+    have_prev = false;
+    have_prev2 = false;
+    have_metric = false;
+    pending_metric = false;
+    consec_skips = 0;
+    last_rel_l1 = std::numeric_limits<float>::infinity();
+    last_audio_rel_l1 = 0.f;
+  }
+
   void run_cached_step(const plan::Settings& attention, const Request& request, Buffers& b, detail::StepHistory& hist,
                        int step, int steps, StepNoiseStage* noise_stage, cudaStream_t stream) {
     if (use_tea) {
@@ -1338,8 +1348,23 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   coarse::Trace trace(model, request, attention,
                         std::span<const coarse::Branch>(branches.data(), has_cfg ? 2 : 1), stream);
 
+  const bool has_sigma_branch = has_sigma_gated_branch(model);
+  std::uint64_t prev_branch_hash =
+      (has_sigma_branch && !evals.empty()) ? hash_active_branches(model, evals[0].sigma) : 0;
+  auto sync_branch_regime = [&](float sigma) {
+    if (!has_sigma_branch) return;
+    const std::uint64_t cur_hash = hash_active_branches(model, sigma);
+    if (cur_hash == prev_branch_hash) return;
+    cache.reset();
+    b.qkv_stats_valid.fill(false);
+    if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+    if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
+    prev_branch_hash = cur_hash;
+  };
+
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
+    sync_branch_regime(ev.sigma);
     trace.refresh(ev.step, stream);
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
     if (cur_no_kf != prev_no_kf) {
@@ -1461,6 +1486,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   int eval_idx = 0;
   for (int step = 0; step < run_steps; ++step) {
     perf::Range nvtx_step("dit_step");
+    sync_branch_regime(evals[std::size_t(eval_idx)].sigma);
     const bool sub = has_substep(request.sampler, request.sigmas, step);
     const bool skip = (step + 1 < run_steps) && cache.should_skip(attention, step, steps);
     const int eval_h = trace.video_h(request), eval_w = trace.video_w(request);
@@ -1491,7 +1517,8 @@ bool has_heterogeneous_va_mask(const Request& request) noexcept {
 
 }
 
-plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
+plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable,
+                                        bool has_sigma_lora) {
   plan::Settings out = attention;
   if (out.step_cache == plan::StepCache::liteca) {
     const int steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0;
@@ -1505,6 +1532,7 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     else if (!request.dwd_adapter.empty() || request.stop_after_step > 0) reason = "dwd_or_early_stop";
     else if (!request.control_latent.empty()) reason = "controlnet";
     else if (has_heterogeneous_va_mask(request)) reason = "heterogeneous_mask";
+    else if (has_sigma_lora) reason = "sigma_lora";
 
     if (reason != nullptr) {
       out.step_cache = plan::StepCache::off;
@@ -1517,6 +1545,17 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
       out.reuse_adaptive = false;
       if (log_disable && had_reuse) perf::state().note("liteca_reuse_off", "liteca disables ref_cache and reuse");
     }
+  }
+  if (has_sigma_lora) {
+    const bool drop_reuse_cache = out.step_cache == plan::StepCache::reuse;
+    const bool dropped =
+        out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || out.reuse_adaptive || drop_reuse_cache;
+    out.ref_cache = plan::RefCache::off;
+    out.ref_cache_mask = 0;
+    out.reuse_blocks = 0;
+    out.reuse_adaptive = false;
+    if (drop_reuse_cache) out.step_cache = plan::StepCache::off;
+    if (log_disable && dropped) perf::state().note("sigma_lora_cache_disable", "sigma_lora disables ref_cache and reuse");
   }
   const bool spectral_on = request.spectral.active();
   if (request.layout_no_kf.rows > 0 || spectral_on) {
@@ -1597,14 +1636,15 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
-  const plan::Settings eff_attn = effective_step_attention(request, attention, false);
+  const plan::Settings eff_attn = effective_step_attention(request, attention, false, has_sigma_gated_branch(model));
   controlnet::prepare(model, request, eff_attn, stream);
   prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
 }
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
-  const plan::Settings eff_attn = apply_skip_reuse(effective_step_attention(request, attention, true),
-                                                   model.buffers.skip_reuse);
+  const plan::Settings eff_attn =
+      apply_skip_reuse(effective_step_attention(request, attention, true, has_sigma_gated_branch(model)),
+                       model.buffers.skip_reuse);
   const int text = detail::text_rows(request);
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const bool has_cfg = request.has_cfg();

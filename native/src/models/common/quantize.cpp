@@ -230,10 +230,12 @@ std::string build_cache_key(const std::filesystem::path& checkpoint, const lora:
                             const linear::int4::CalibrateOptions* opts_override) {
   linear::int4::CacheKeyInputs kin{
       .checkpoint = checkpoint, .fold_loras = {}, .act_scales = act_scales_path, .adapter_overlay = adapter_overlay};
-  for (const lora::File& lf : stack.files) {
-    if (lf.apply != lora::Apply::fold) continue;
-    const std::uint64_t fsz = std::filesystem::exists(lf.path) ? std::filesystem::file_size(lf.path) : 0;
-    kin.fold_loras.push_back({lf.path.filename().string(), lf.strength, fsz, lf.path});
+  for (const lora::File& lora_file : stack.files) {
+    if (lora_file.apply != lora::Apply::fold) continue;
+    const std::uint64_t file_size =
+        std::filesystem::exists(lora_file.path) ? std::filesystem::file_size(lora_file.path) : 0;
+    kin.fold_loras.push_back({lora_file.path.filename().string(), lora_file.strength, file_size, lora_file.path,
+                              lora::format_block_mask(lora_file.blocks)});
   }
   return linear::int4::compute_cache_key(kin, tag_override, opts_override);
 }

@@ -33,7 +33,8 @@ int linear_chunk_rows(linear::Format fmt) noexcept {
   return (fmt == linear::Format::int8) ? k_int8_chunk_rows : k_bf16_chunk_rows;
 }
 
-nn::Linear bind_slot(const std::byte* base, const LinearSlot& slot, int chunk_rows) noexcept {
+nn::Linear bind_slot(const std::byte* base, const LinearSlot& slot, int chunk_rows,
+                     std::span<const lora::Factors> branch) noexcept {
   nn::Linear l{};
   l.format = slot.format;
   l.w.codes = const_cast<std::byte*>(base + slot.codes_off);
@@ -43,8 +44,13 @@ nn::Linear bind_slot(const std::byte* base, const LinearSlot& slot, int chunk_ro
   l.w.bias = slot.has_bias ? reinterpret_cast<const __nv_bfloat16*>(base + slot.bias_off) : nullptr;
   l.w.rows = slot.rows;
   l.w.cols = slot.cols;
-  l.branch = slot.branch;
+  l.branch = branch;
   l.chunk_rows = chunk_rows;
+  return l;
+}
+
+nn::Linear with_branch(nn::Linear l, std::span<const lora::Factors> branch) noexcept {
+  l.branch = branch;
   return l;
 }
 
@@ -139,7 +145,9 @@ void Ideogram4Dit::release_scratch() noexcept {
   rope_sin_dev_ = nullptr;
   cond_l_text_ = cond_l_ref_ = cond_l_img_ = 0;
   adaln_all_dev_ = final_silu_all_dev_ = adaln_slot_dev_ = final_silu_slot_dev_ = nullptr;
+  prepared_sigmas_.clear();
   prepared_steps_ = 0;
+  body_scratch_dirty_ = true;
 }
 
 bool Ideogram4Dit::free_vram(cudaStream_t stream) {
@@ -162,6 +170,8 @@ void Ideogram4Dit::release_vram() noexcept {
   fixed_arena_.release();
   branch_arena_.release();
   branch_tables_.clear();
+  branch_sigma_buf_.clear();
+  prepared_sigmas_.clear();
   heap_.reset_nothrow();
   blocks_.clear();
   ring_pieces_ = {};
@@ -252,10 +262,8 @@ void Ideogram4Dit::prepare_conditioning(const CondSpec& spec, cudaStream_t strea
   nn::Ctx meas = nn::Ctx::measure();
   run_llm_chunk(meas, chunk_max, nullptr, nullptr);
   run_ref(meas);
-  const bool all_resident = (resident_blocks_ == arch_.num_layers);
-  nn::Ctx body_meas = nn::Ctx::measure();
-  run_body_impl(body_meas, nullptr, nullptr, all_resident, nullptr, nullptr);
-  ensure_scratch(std::max(meas.total_bytes(), body_meas.total_bytes()));
+  ensure_scratch(std::max(meas.total_bytes(), measure_body_scratch()));
+  body_scratch_dirty_ = false;
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
   for (int row = 0; row < spec.l_text; row += k_llm_chunk_tokens) {
@@ -297,7 +305,11 @@ void Ideogram4Dit::prepare_timesteps(std::span<const float> t_values, cudaStream
   final_silu_all_dev_ = b.alloc<__nv_bfloat16>(std::size_t(steps) * std::size_t(arch_.adaln_dim));
   adaln_slot_dev_ = b.alloc<__nv_bfloat16>(std::size_t(arch_.adaln_dim));
   final_silu_slot_dev_ = b.alloc<__nv_bfloat16>(std::size_t(arch_.adaln_dim));
+  prepared_sigmas_.resize(static_cast<std::size_t>(steps));
+  for (int i = 0; i < steps; ++i)
+    prepared_sigmas_[static_cast<std::size_t>(i)] = std::clamp(1.f - t_values[static_cast<std::size_t>(i)], 0.f, 1.f);
   prepared_steps_ = steps;
+  body_scratch_dirty_ = true;
 
   const std::vector<__nv_bfloat16> sin_host = build_sinusoidal_embeddings(t_values, arch_.emb_dim);
 
@@ -333,16 +345,111 @@ void Ideogram4Dit::prepare_timesteps(std::span<const float> t_values, cudaStream
   run_ts(ctx);
 }
 
+std::uint64_t Ideogram4Dit::hash_sigma_branches(float sigma) const noexcept {
+  std::uint64_t active_hash = lora::k_active_hash_seed;
+  lora::mix_active_hash(active_hash, fixed_.input_proj.branch, sigma);
+  lora::mix_active_hash(active_hash, fixed_.final_adaln.branch, sigma);
+  lora::mix_active_hash(active_hash, fixed_.final_linear.branch, sigma);
+  for (const BlockLayout& blk : blocks_) {
+    lora::mix_active_hash(active_hash, blk.adaln_modulation.branch, sigma);
+    lora::mix_active_hash(active_hash, blk.qkv.branch, sigma);
+    lora::mix_active_hash(active_hash, blk.o.branch, sigma);
+    lora::mix_active_hash(active_hash, blk.w13.branch, sigma);
+    lora::mix_active_hash(active_hash, blk.w2.branch, sigma);
+  }
+  return active_hash;
+}
+
+bool Ideogram4Dit::int8_fast_hw_eligible(int l_total) const noexcept {
+  const int d = arch_.emb_dim;
+  return (format_ == linear::Format::int8) && (d % 256 == 0) && (d <= 8192) && (arch_.head_dim == 256) &&
+         (arch_.intermediate_size % 256 == 0) && (l_total <= linear_chunk_rows(format_)) &&
+         linear::swiglu_quant_supported(linear::Format::int8, linear::Path::base);
+}
+
+std::size_t Ideogram4Dit::measure_body_scratch() {
+  auto measure_one = [&](BranchEval mode, float sigma) {
+    nn::Ctx meas = nn::Ctx::measure();
+    run_body_impl(meas, nullptr, nullptr, false, mode, sigma, nullptr, nullptr);
+    return meas.total_bytes();
+  };
+  std::size_t peak = measure_one(BranchEval::all_on, 0.f);
+  std::vector<float> breakpoints;
+  lora::append_sigma_breakpoints(fixed_.input_proj.branch, breakpoints);
+  lora::append_sigma_breakpoints(fixed_.final_adaln.branch, breakpoints);
+  lora::append_sigma_breakpoints(fixed_.final_linear.branch, breakpoints);
+  for (const BlockLayout& blk : blocks_) {
+    lora::append_sigma_breakpoints(blk.adaln_modulation.branch, breakpoints);
+    lora::append_sigma_breakpoints(blk.qkv.branch, breakpoints);
+    lora::append_sigma_breakpoints(blk.o.branch, breakpoints);
+    lora::append_sigma_breakpoints(blk.w13.branch, breakpoints);
+    lora::append_sigma_breakpoints(blk.w2.branch, breakpoints);
+  }
+  if (breakpoints.empty()) return peak;
+
+  peak = std::max(peak, measure_one(BranchEval::gated_off, -2.f));
+  std::vector<std::uint64_t> seen_hashes;
+  auto measure_sigma = [&](float probe_sigma) {
+    const std::uint64_t h = hash_sigma_branches(probe_sigma);
+    if (std::find(seen_hashes.begin(), seen_hashes.end(), h) != seen_hashes.end()) return;
+    seen_hashes.push_back(h);
+    peak = std::max(peak, measure_one(BranchEval::at_sigma, probe_sigma));
+  };
+  for (float probe_sigma : lora::sigma_regime_probes(std::move(breakpoints))) measure_sigma(probe_sigma);
+  for (float step_sigma : prepared_sigmas_) measure_sigma(step_sigma);
+  return peak;
+}
+
+void Ideogram4Dit::record_step_fusions(float sigma) const {
+  const int l_total = cond_l_text_ + cond_l_ref_ + cond_l_img_;
+  const int d = arch_.emb_dim;
+  const bool int8_fast_hw = int8_fast_hw_eligible(l_total);
+  const bool bf16_fuse_ok = (d % 8 == 0) && (d <= 8192);
+  for (const BlockLayout& blk : blocks_) {
+    const bool has_branch = lora::any_active_at_sigma(blk.qkv.branch, sigma) ||
+                            lora::any_active_at_sigma(blk.w13.branch, sigma) ||
+                            lora::any_active_at_sigma(blk.w2.branch, sigma);
+    const bool fused_i8 = int8_fast_hw && blk.qkv.format == linear::Format::int8 &&
+                          blk.o.format == linear::Format::int8 && blk.w13.format == linear::Format::int8 &&
+                          blk.w2.format == linear::Format::int8 && !has_branch;
+    if (fused_i8) {
+      perf::state().record_fusion("quant_norm", true);
+      perf::state().record_fusion("attn_gate", true);
+      perf::state().record_fusion("swiglu_quant", true);
+      perf::state().record_fusion("mlp_gate", true);
+    } else {
+      const perf::OffReason i8_off =
+          (format_ != linear::Format::int8) ? nn::k_off_bf16
+          : !int8_fast_hw                   ? nn::k_off_shape_unsupported
+          : has_branch                      ? nn::k_off_branch_lora
+                                            : nn::k_off_mixed_format;
+      perf::state().record_fusion("quant_norm", false, i8_off);
+      perf::state().record_fusion("attn_gate", bf16_fuse_ok, nn::k_off_shape_unsupported);
+      perf::state().record_fusion("swiglu_quant", false, i8_off);
+      perf::state().record_fusion("mlp_gate", false, i8_off);
+    }
+  }
+}
+
 void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident,
-                                 void (*on_block)(void* ctx, int block, int total), void* on_block_ctx) {
+                                 BranchEval eval_mode, float sigma, void (*on_block)(void* ctx, int block, int total),
+                                 void* on_block_ctx) {
+  const float eff_sigma = (eval_mode == BranchEval::gated_off) ? -2.f : sigma;
+  auto active_branch = [&](std::span<const lora::Factors> branch) -> std::span<const lora::Factors> {
+    return eval_mode == BranchEval::all_on ? branch : lora::filter_sigma(branch, eff_sigma, branch_sigma_buf_);
+  };
+  auto active_pair = [&](std::span<const lora::Factors> first, std::span<const lora::Factors> second) {
+    return eval_mode == BranchEval::all_on ? std::pair{first, second}
+                                           : lora::filter_sigma_pair(first, second, eff_sigma, branch_sigma_buf_);
+  };
+  auto has_active_branch = [&](std::span<const lora::Factors> branch) noexcept -> bool {
+    return eval_mode == BranchEval::all_on ? !branch.empty() : lora::any_active_at_sigma(branch, eff_sigma);
+  };
   const int l_cond = cond_l_text_ + cond_l_ref_;
   const int l_total = l_cond + cond_l_img_;
   const int d = arch_.emb_dim;
   const int chunk_rows = linear_chunk_rows(format_);
-  const bool int8_fast_hw =
-      (format_ == linear::Format::int8) && (d % 256 == 0) && (d <= 8192) && (arch_.head_dim == 256) &&
-      (arch_.intermediate_size % 256 == 0) && (l_total <= chunk_rows) &&
-      linear::swiglu_quant_supported(linear::Format::int8, linear::Path::base);
+  const bool int8_fast_hw = int8_fast_hw_eligible(l_total);
   const bool bf16_fuse_ok = (d % 8 == 0) && (d <= 8192);
   const bool use_fp8_attn = kernels::fp8_attn_supported() && (l_total >= 256);
 
@@ -359,7 +466,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
       norm::f32_to_bf16(z_f32_dev, z_bf16.data, std::size_t(cond_l_img_) * std::size_t(arch_.in_channels), c.stream);
     }
     nn::Tensor<__nv_bfloat16> h_img{h.data + std::size_t(l_cond) * std::size_t(d), cond_l_img_, d};
-    fixed_.input_proj.forward(c, z_bf16, h_img);
+    with_branch(fixed_.input_proj, active_branch(fixed_.input_proj.branch)).forward(c, z_bf16, h_img);
     if (!c.is_measuring()) {
       kernels::add_indicator_pair(h_img.data, fixed_.embed_image_indicator + d, fixed_.ref_latent_indicator,
                                   cond_l_img_, d, c.stream);
@@ -372,14 +479,15 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
     if (!int8_fast_hw) return false;
     const BlockLayout& b = blocks_[static_cast<std::size_t>(idx)];
     return b.qkv.format == linear::Format::int8 && b.o.format == linear::Format::int8 &&
-           b.w13.format == linear::Format::int8 && b.w2.format == linear::Format::int8 && b.qkv.branch.empty() &&
-           b.w13.branch.empty() && b.w2.branch.empty();
+           b.w13.format == linear::Format::int8 && b.w2.format == linear::Format::int8 &&
+           !has_active_branch(b.qkv.branch) && !has_active_branch(b.w13.branch) && !has_active_branch(b.w2.branch);
   };
 
   auto compute_adaln = [&](nn::Ctx& ctx, const std::byte* base, const BlockLayout& blk, nn::Tensor<float> mod_f32) {
     auto sc = ctx.scope();
     auto mod_bf16 = ctx.alloc<__nv_bfloat16>(1, 4 * d);
-    const nn::Linear adaln_lin = bind_slot(base, blk.adaln_modulation, chunk_rows);
+    const nn::Linear adaln_lin =
+        bind_slot(base, blk.adaln_modulation, chunk_rows, active_branch(blk.adaln_modulation.branch));
     adaln_lin.forward(ctx, adaln_slot, mod_bf16);
     if (!ctx.is_measuring()) kernels::prepare_adaln_mod(mod_bf16.data, mod_f32.data, d, ctx.stream);
   };
@@ -399,24 +507,6 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
   auto run_one_block = [&](int blk_idx, const std::byte* blk_base, const std::byte* next_blk_base) {
     const BlockLayout& blk = blocks_[static_cast<std::size_t>(blk_idx)];
     const bool fused_i8 = block_can_fuse_int8(blk_idx);
-    if (c.is_measuring()) {
-      if (fused_i8) {
-        perf::state().record_fusion("quant_norm", true);
-        perf::state().record_fusion("attn_gate", true);
-        perf::state().record_fusion("swiglu_quant", true);
-        perf::state().record_fusion("mlp_gate", true);
-      } else {
-        const perf::OffReason i8_off =
-            (format_ != linear::Format::int8)                                                ? nn::k_off_bf16
-            : !int8_fast_hw                                                                  ? nn::k_off_shape_unsupported
-            : (!blk.qkv.branch.empty() || !blk.w13.branch.empty() || !blk.w2.branch.empty()) ? nn::k_off_branch_lora
-                                                                                             : nn::k_off_mixed_format;
-        perf::state().record_fusion("quant_norm", false, i8_off);
-        perf::state().record_fusion("attn_gate", bf16_fuse_ok, nn::k_off_shape_unsupported);
-        perf::state().record_fusion("swiglu_quant", false, i8_off);
-        perf::state().record_fusion("mlp_gate", false, i8_off);
-      }
-    }
     const bool chain_next =
         fused_i8 && (next_blk_base != nullptr) && (blk_idx + 1 < arch_.num_layers) && block_can_fuse_int8(blk_idx + 1);
 
@@ -436,8 +526,9 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
     const auto* norm_q = reinterpret_cast<const __nv_bfloat16*>(blk_base + blk.norm_q);
     const auto* norm_k = reinterpret_cast<const __nv_bfloat16*>(blk_base + blk.norm_k);
 
-    const nn::Linear qkv_lin = bind_slot(blk_base, blk.qkv, chunk_rows);
-    const nn::Linear o_lin = bind_slot(blk_base, blk.o, chunk_rows);
+    const auto [qkv_branch, o_branch] = active_pair(blk.qkv.branch, blk.o.branch);
+    const nn::Linear qkv_lin = bind_slot(blk_base, blk.qkv, chunk_rows, qkv_branch);
+    const nn::Linear o_lin = bind_slot(blk_base, blk.o, chunk_rows, o_branch);
 
     if (fused_i8) {
       auto blk_sc = c.scope();
@@ -481,8 +572,8 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
 
       {
         auto mlp_sc = c.scope();
-        const nn::Linear w13_lin = bind_slot(blk_base, blk.w13, chunk_rows);
-        const nn::Linear w2_lin = bind_slot(blk_base, blk.w2, chunk_rows);
+        const nn::Linear w13_lin = bind_slot(blk_base, blk.w13, chunk_rows, {});
+        const nn::Linear w2_lin = bind_slot(blk_base, blk.w2, chunk_rows, {});
         auto mlp_out = c.alloc<__nv_bfloat16>(l_total, d);
         {
           auto fc_sc = c.scope();
@@ -563,9 +654,10 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
 
     {
       auto mlp_sc = c.scope();
+      const auto [w13_branch, w2_branch] = active_pair(blk.w13.branch, blk.w2.branch);
       nn::Mlp mlp{};
-      mlp.fc1 = bind_slot(blk_base, blk.w13, chunk_rows);
-      mlp.fc2 = bind_slot(blk_base, blk.w2, chunk_rows);
+      mlp.fc1 = bind_slot(blk_base, blk.w13, chunk_rows, w13_branch);
+      mlp.fc2 = bind_slot(blk_base, blk.w2, chunk_rows, w2_branch);
       mlp.act = nn::Activation::swiglu;
       mlp.chunk_rows = chunk_rows;
       mlp.swiglu_quant = true;
@@ -625,7 +717,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
     auto final_scale_bf16 = c.alloc<__nv_bfloat16>(1, d);
     auto final_scale_f32 = c.alloc<float>(1, d);
     auto x_final = c.alloc<__nv_bfloat16>(cond_l_img_, d);
-    fixed_.final_adaln.forward(c, final_silu, final_scale_bf16);
+    with_branch(fixed_.final_adaln, active_branch(fixed_.final_adaln.branch)).forward(c, final_silu, final_scale_bf16);
     if (!c.is_measuring()) {
       norm::bf16_to_f32(final_scale_bf16.data, final_scale_f32.data, static_cast<std::size_t>(d), c.stream);
       const __nv_bfloat16* h_img_ptr = h.data + std::size_t(l_cond) * std::size_t(d);
@@ -633,14 +725,14 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
                                 x_final.data, c.stream);
     }
     nn::Tensor<__nv_bfloat16> v_out{v_bf16_dev, cond_l_img_, arch_.in_channels};
-    fixed_.final_linear.forward(c, x_final, v_out);
+    with_branch(fixed_.final_linear, active_branch(fixed_.final_linear.branch)).forward(c, x_final, v_out);
   }
 }
 
-void Ideogram4Dit::run_body(const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident, cudaStream_t stream,
-                            void (*on_block)(void* ctx, int block, int total), void* on_block_ctx) {
+void Ideogram4Dit::run_body(const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident, float sigma,
+                            cudaStream_t stream, void (*on_block)(void* ctx, int block, int total), void* on_block_ctx) {
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
-  run_body_impl(ctx, z_f32_dev, v_bf16_dev, all_resident, on_block, on_block_ctx);
+  run_body_impl(ctx, z_f32_dev, v_bf16_dev, all_resident, BranchEval::at_sigma, sigma, on_block, on_block_ctx);
 }
 
 void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev,
@@ -651,6 +743,7 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
   TELA_CHECK(step_idx >= 0 && step_idx < prepared_steps_, "ideogram4: step_idx out of range");
   TELA_CHECK(cond_l_text_ > 0 && cond_l_img_ > 0, "ideogram4: conditioning not prepared");
   TELA_CHECK(z_f32_dev != nullptr && v_bf16_dev != nullptr, "ideogram4: null step buffers");
+  const float sigma = prepared_sigmas_[static_cast<std::size_t>(step_idx)];
 
   const std::size_t adaln_bytes = static_cast<std::size_t>(arch_.adaln_dim) * sizeof(__nv_bfloat16);
   CUDA_CHECK(cudaMemcpyAsync(adaln_slot_dev_, adaln_all_dev_ + std::size_t(step_idx) * std::size_t(arch_.adaln_dim),
@@ -660,9 +753,11 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
                              cudaMemcpyDeviceToDevice, stream));
 
   const bool all_resident = (resident_blocks_ == arch_.num_layers);
-  nn::Ctx meas = nn::Ctx::measure();
-  run_body_impl(meas, z_f32_dev, v_bf16_dev, all_resident, nullptr, nullptr);
-  ensure_scratch(meas.total_bytes());
+  if (body_scratch_dirty_) {
+    ensure_scratch(measure_body_scratch());
+    body_scratch_dirty_ = false;
+  }
+  record_step_fusions(sigma);
 
   const bool allow_graph = all_resident && graph_mode != plan::CudaGraph::off && stream != nullptr && on_block == nullptr;
   if (!allow_graph) {
@@ -670,18 +765,19 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
     else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
     else if (!all_resident) perf::state().record_graph_off(perf::k_off_streamed_blocks);
     else if (on_block != nullptr) perf::state().record_graph_off(perf::OffReason{"progress_cb", false});
-    run_body(z_f32_dev, v_bf16_dev, all_resident, stream, on_block, on_block_ctx);
+    run_body(z_f32_dev, v_bf16_dev, all_resident, sigma, stream, on_block, on_block_ctx);
     return;
   }
 
   const int l_total = cond_l_text_ + cond_l_ref_ + cond_l_img_;
+  const std::uint64_t branch_active_hash = hash_sigma_branches(sigma);
   const WarmShapeKey warm{
       device_, cond_l_text_, cond_l_ref_, cond_l_img_, arch_.num_layers, arch_.emb_dim, arch_.num_heads,
       arch_.intermediate_size, linear_chunk_rows(format_), format_,
-      kernels::fp8_attn_supported() && (l_total >= 256),
+      kernels::fp8_attn_supported() && (l_total >= 256), branch_active_hash,
   };
   if (!graph_cache_.is_warmed(warm)) {
-    run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr);
+    run_body(z_f32_dev, v_bf16_dev, true, sigma, stream, nullptr, nullptr);
     graph_cache_.mark_warmed(warm);
     if (prepared_steps_ < 2) perf::state().record_graph_off(perf::k_off_single_step);
     return;
@@ -689,7 +785,7 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
 
   const GraphKey key{
       warm,
-      weights_hash_,
+      quant::hash_weights_fnv1a({weights_hash_, branch_active_hash}),
       lora_generation_,
       reinterpret_cast<std::uintptr_t>(z_f32_dev),
       reinterpret_cast<std::uintptr_t>(v_bf16_dev),
@@ -703,10 +799,10 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
       stream,
   };
   const model::GraphCaptureResult res = model::capture_or_replay(
-      graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr); });
+      graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, true, sigma, stream, nullptr, nullptr); });
   if (res.status == model::GraphReplay::fallback) {
     if (res.error) perf::state().note("cuda_graph_error", res.error);
-    run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr);
+    run_body(z_f32_dev, v_bf16_dev, true, sigma, stream, nullptr, nullptr);
   }
 }
 

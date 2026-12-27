@@ -23,6 +23,7 @@ struct WarmShapeKey {
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
   attn::Path sparse = attn::Path::mma_int8;
+  std::uint64_t branch_active_hash = 0;
   bool operator==(const WarmShapeKey&) const = default;
 };
 
@@ -81,6 +82,9 @@ struct GraphGate {
   bool eligible = false;
   perf::OffReason reason = perf::k_off_none;
 };
+
+bool has_sigma_gated_branch(const Model& model) noexcept;
+std::uint64_t hash_active_branches(const Model& model, float sigma) noexcept;
 
 GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
                            const plan::Settings& attention, cudaStream_t stream, std::uint64_t skip_block_mask = 0);

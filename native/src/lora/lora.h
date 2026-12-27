@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -27,10 +28,34 @@ inline constexpr std::pair<std::string_view, Apply> apply_names[] = {{"fold", Ap
 enum class AdapterKind : std::uint8_t { lora, kron, loha, diff };
 enum class BranchKind : std::uint8_t { kernel, shadow_fold };
 
+struct BlockMask {
+  static constexpr int k_max_blocks = 256;
+  std::array<std::uint64_t, 4> words{};
+  bool active = false;
+
+  void set(int idx) noexcept {
+    if (idx < 0 || idx >= k_max_blocks) return;
+    words[static_cast<std::size_t>(idx >> 6)] |= (std::uint64_t(1) << (idx & 63));
+    active = true;
+  }
+  bool contains(int idx) const noexcept {
+    if (!active) return true;
+    if (idx < 0 || idx >= k_max_blocks) return false;
+    return ((words[static_cast<std::size_t>(idx >> 6)] >> (idx & 63)) & 1ull) != 0;
+  }
+  bool operator==(const BlockMask&) const = default;
+};
+
 struct File {
   std::filesystem::path path;
   float strength = 1.f;
   Apply apply = Apply::fold;
+  float sigma_min = 0.f;
+  float sigma_max = 1.f;
+  BlockMask blocks{};
+
+  bool has_sigma_gate() const noexcept { return sigma_min > 0.f || sigma_max < 1.f; }
+  bool operator==(const File&) const = default;
 };
 
 struct Linear {
@@ -41,6 +66,8 @@ struct Linear {
   BranchKind branch = BranchKind::kernel;
   bool has_bias = false;
   int skip_in_cols = 0;
+  int block = -1;
+  bool step_invariant = false;
 };
 
 struct Alias {
@@ -64,6 +91,8 @@ struct Factors {
   float scale = 0.f;
   float alpha_scale = 1.f;
   float strength = 1.f;
+  float sigma_min = 0.f;
+  float sigma_max = 1.f;
   const float* dora_scale = nullptr;
   bool dora_input_axis = false;
 
@@ -96,7 +125,7 @@ struct Factors {
 
   static Factors make_lora(const __nv_bfloat16* a, const __nv_bfloat16* b, int rank, int out_rows, float scale,
                            float alpha_scale, float strength, int row_offset = 0, const float* dora_scale = nullptr,
-                           bool dora_input_axis = false) noexcept {
+                           bool dora_input_axis = false, float sigma_min = 0.f, float sigma_max = 1.f) noexcept {
     Factors f{};
     f.kind = AdapterKind::lora;
     f.out_rows = out_rows;
@@ -104,6 +133,8 @@ struct Factors {
     f.scale = scale;
     f.alpha_scale = alpha_scale;
     f.strength = strength;
+    f.sigma_min = sigma_min;
+    f.sigma_max = sigma_max;
     f.dora_scale = dora_scale;
     f.dora_input_axis = dora_input_axis;
     f.lora = {a, b, rank};
@@ -112,7 +143,8 @@ struct Factors {
 
   static Factors make_kron(const __nv_bfloat16* w1, const __nv_bfloat16* w2, int r1, int c1, int r2, int c2,
                            bool swap_halves, float scale, float alpha_scale, float strength, int row_offset = 0,
-                           const float* dora_scale = nullptr, bool dora_input_axis = false) noexcept {
+                           const float* dora_scale = nullptr, bool dora_input_axis = false, float sigma_min = 0.f,
+                           float sigma_max = 1.f) noexcept {
     Factors f{};
     f.kind = AdapterKind::kron;
     f.out_rows = r1 * r2;
@@ -120,6 +152,8 @@ struct Factors {
     f.scale = scale;
     f.alpha_scale = alpha_scale;
     f.strength = strength;
+    f.sigma_min = sigma_min;
+    f.sigma_max = sigma_max;
     f.dora_scale = dora_scale;
     f.dora_input_axis = dora_input_axis;
     f.kron = {w1, w2, r1, c1, r2, c2, swap_halves};
@@ -129,7 +163,7 @@ struct Factors {
   static Factors make_loha(const __nv_bfloat16* w1_a, const __nv_bfloat16* w1_b, const __nv_bfloat16* w2_a,
                            const __nv_bfloat16* w2_b, int r1, int r2, int out_rows, float scale, float alpha_scale,
                            float strength, int row_offset = 0, const float* dora_scale = nullptr,
-                           bool dora_input_axis = false) noexcept {
+                           bool dora_input_axis = false, float sigma_min = 0.f, float sigma_max = 1.f) noexcept {
     Factors f{};
     f.kind = AdapterKind::loha;
     f.out_rows = out_rows;
@@ -137,6 +171,8 @@ struct Factors {
     f.scale = scale;
     f.alpha_scale = alpha_scale;
     f.strength = strength;
+    f.sigma_min = sigma_min;
+    f.sigma_max = sigma_max;
     f.dora_scale = dora_scale;
     f.dora_input_axis = dora_input_axis;
     f.loha = {w1_a, w1_b, w2_a, w2_b, r1, r2};
@@ -144,7 +180,8 @@ struct Factors {
   }
 
   static Factors make_diff(const __nv_bfloat16* delta, int out_rows, float scale, float strength, int row_offset = 0,
-                           const float* dora_scale = nullptr, bool dora_input_axis = false) noexcept {
+                           const float* dora_scale = nullptr, bool dora_input_axis = false, float sigma_min = 0.f,
+                           float sigma_max = 1.f) noexcept {
     Factors f{};
     f.kind = AdapterKind::diff;
     f.out_rows = out_rows;
@@ -152,6 +189,8 @@ struct Factors {
     f.scale = scale;
     f.alpha_scale = 1.f;
     f.strength = strength;
+    f.sigma_min = sigma_min;
+    f.sigma_max = sigma_max;
     f.dora_scale = dora_scale;
     f.dora_input_axis = dora_input_axis;
     f.diff = {delta};
@@ -230,9 +269,83 @@ std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::str
 HostFactors read_host(const Stack& stack, Apply apply, std::string_view key);
 void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<float> host_bias);
 
+inline constexpr std::uint64_t k_active_hash_seed = 14695981039346656037ull;
+
 Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noexcept;
 std::uint64_t hash(const Factors& f) noexcept;
+void mix_active_hash(std::uint64_t& h, std::span<const Factors> factors, float sigma) noexcept;
 bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, std::vector<Factors>& dst);
+int infer_block_index(const Linear& lin) noexcept;
+std::string format_block_mask(const BlockMask& mask);
+void append_sigma_breakpoints(std::span<const Factors> factors, std::vector<float>& out);
+std::vector<float> sigma_regime_probes(std::vector<float> breakpoints);
+
+inline bool has_sigma_gate(const Factors& f) noexcept { return f.sigma_min > 0.f || f.sigma_max < 1.f; }
+
+inline bool active_at_sigma(const Factors& f, float sigma) noexcept {
+  constexpr float k_eps = 1e-6f;
+  return !has_sigma_gate(f) || (sigma >= f.sigma_min - k_eps && sigma <= f.sigma_max + k_eps);
+}
+
+inline bool any_sigma_gated(std::span<const Factors> factors) noexcept {
+  for (const Factors& f : factors)
+    if (has_sigma_gate(f)) return true;
+  return false;
+}
+
+inline bool any_active_at_sigma(std::span<const Factors> factors, float sigma) noexcept {
+  for (const Factors& f : factors)
+    if (active_at_sigma(f, sigma)) return true;
+  return false;
+}
+
+inline std::span<const Factors> filter_sigma(std::span<const Factors> src, float sigma, std::vector<Factors>& dst) {
+  if (src.empty()) return {};
+  bool all_active = true;
+  for (const Factors& factor : src) {
+    if (!active_at_sigma(factor, sigma)) {
+      all_active = false;
+      break;
+    }
+  }
+  if (all_active) return src;
+  dst.clear();
+  for (const Factors& factor : src)
+    if (active_at_sigma(factor, sigma)) dst.push_back(factor);
+  return dst;
+}
+
+inline std::pair<std::span<const Factors>, std::span<const Factors>> filter_sigma_pair(
+    std::span<const Factors> first, std::span<const Factors> second, float sigma, std::vector<Factors>& dst) {
+  auto all_active = [sigma](std::span<const Factors> src) noexcept {
+    for (const Factors& factor : src)
+      if (!active_at_sigma(factor, sigma)) return false;
+    return true;
+  };
+  const bool first_all = first.empty() || all_active(first);
+  const bool second_all = second.empty() || all_active(second);
+  if (first_all && second_all) return {first, second};
+  dst.clear();
+  const std::size_t need = (first_all ? 0 : first.size()) + (second_all ? 0 : second.size());
+  if (dst.capacity() < need) dst.reserve(need);
+  std::span<const Factors> out_first = first;
+  if (!first_all) {
+    const std::size_t begin = dst.size();
+    for (const Factors& factor : first)
+      if (active_at_sigma(factor, sigma)) dst.push_back(factor);
+    out_first = dst.size() > begin ? std::span<const Factors>(dst.data() + begin, dst.size() - begin)
+                                   : std::span<const Factors>{};
+  }
+  std::span<const Factors> out_second = second;
+  if (!second_all) {
+    const std::size_t begin = dst.size();
+    for (const Factors& factor : second)
+      if (active_at_sigma(factor, sigma)) dst.push_back(factor);
+    out_second = dst.size() > begin ? std::span<const Factors>(dst.data() + begin, dst.size() - begin)
+                                    : std::span<const Factors>{};
+  }
+  return {out_first, out_second};
+}
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
           void* scratch = nullptr, std::size_t scratch_bytes = 0);

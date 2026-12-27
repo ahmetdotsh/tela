@@ -178,6 +178,7 @@ void clear_branches(Model& model, bool release_va) noexcept {
   w.condition_branch = {};
   model.branch_resident_blocks = block_count;
   model.branch_rebase_buf.clear();
+  model.branch_sigma_buf.clear();
   ++w.branch_generation;
   if (release_va) model.branch_heap.release_va();
   else model.branch_heap.reset_nothrow();
@@ -375,6 +376,8 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   }
   std::vector<lora::Factors> next_rebase_buf;
   next_rebase_buf.reserve(max_blk_factors);
+  std::vector<lora::Factors> next_sigma_buf;
+  next_sigma_buf.reserve(max_blk_factors);
 
   uploader.drain();
   gpu::sync_setup(stream);
@@ -383,6 +386,7 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   std::swap(model.branch_heap, next_heap);
   std::swap(w.branch_factors, next_factors);
   std::swap(model.branch_rebase_buf, next_rebase_buf);
+  std::swap(model.branch_sigma_buf, next_sigma_buf);
   w.io = next_io;
   w.head = std::move(next_head);
   w.branch_non_block_bytes = next_non_block_bytes;

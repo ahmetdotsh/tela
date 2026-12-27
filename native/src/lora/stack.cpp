@@ -115,6 +115,7 @@ struct Entry {
   int row_offset = 0, out_rows = 0, in_cols = 0;
   bool swap_up_halves = false;
   float alpha_scale = 1.f, strength = 1.f, scale = 0.f;
+  float sigma_min = 0.f, sigma_max = 1.f;
   std::string dora_name;
   bool dora_input_axis = false;
   int dora_elems = 0;
@@ -134,6 +135,7 @@ struct PlannedItem {
   AdapterKind kind = AdapterKind::lora;
   int row_offset = 0, out_rows = 0, in_cols = 0, pad_rank = 0;
   float scale = 0.f, alpha_scale = 1.f, strength = 1.f;
+  float sigma_min = 0.f, sigma_max = 1.f;
   bool dora_input_axis = false;
   int dora_elems = 0, r1 = 0, c1 = 0, r2 = 0, c2 = 0;
   bool swap_kron_halves = false;
@@ -469,15 +471,21 @@ std::vector<PlannedItem> plan_target(const Stack& stack, Apply apply, std::strin
     if (pack_kernel_branch && e.kind == AdapterKind::lora) {
       PlannedItem* grp = nullptr;
       for (PlannedItem& p : out)
-        if (p.kind == AdapterKind::lora && p.row_offset == e.row_offset && p.out_rows == e.out_rows) { grp = &p; break; }
+        if (p.kind == AdapterKind::lora && p.row_offset == e.row_offset && p.out_rows == e.out_rows &&
+            p.sigma_min == e.sigma_min && p.sigma_max == e.sigma_max) {
+          grp = &p;
+          break;
+        }
       if (!grp)
         grp = &out.emplace_back(PlannedItem{.kind = AdapterKind::lora, .row_offset = e.row_offset,
-                                            .out_rows = e.out_rows, .in_cols = e.in_cols});
+                                            .out_rows = e.out_rows, .in_cols = e.in_cols,
+                                            .sigma_min = e.sigma_min, .sigma_max = e.sigma_max});
       grp->entries.push_back(&e);
       continue;
     }
     PlannedItem item{.kind = e.kind, .row_offset = e.row_offset, .out_rows = e.out_rows, .in_cols = e.in_cols,
                      .pad_rank = e.rank, .scale = e.scale, .alpha_scale = e.alpha_scale, .strength = e.strength,
+                     .sigma_min = e.sigma_min, .sigma_max = e.sigma_max,
                      .dora_input_axis = e.dora_input_axis, .dora_elems = e.dora_elems, .r1 = e.r1, .c1 = e.c1,
                      .r2 = e.r2, .c2 = e.c2,
                      .swap_kron_halves = (e.kind == AdapterKind::kron) && e.swap_up_halves && (e.r1 % 2 != 0),
@@ -520,7 +528,7 @@ std::vector<Factors> emit_planned(const Stack& stack, const std::vector<PlannedI
                                                 : emit_bf16(build_lora_a(map, e, p.pad_rank));
           const __nv_bfloat16* b = emit_view(map, e.t1, p.out_rows, p.pad_rank, e.swap_up_halves);
           out.push_back(Factors::make_lora(a, b, p.pad_rank, p.out_rows, p.scale, p.alpha_scale, p.strength,
-                                           p.row_offset, dora_ptr, p.dora_input_axis));
+                                           p.row_offset, dora_ptr, p.dora_input_axis, p.sigma_min, p.sigma_max));
         } else {
           std::vector<__nv_bfloat16> a_buf(std::size_t(p.pad_rank) * p.in_cols, __float2bfloat16_rn(0.f));
           std::vector<__nv_bfloat16> b_buf(std::size_t(p.out_rows) * p.pad_rank, __float2bfloat16_rn(0.f));
@@ -538,7 +546,8 @@ std::vector<Factors> emit_planned(const Stack& stack, const std::vector<PlannedI
             r_off += pe->rank;
           }
           out.push_back(Factors::make_lora(emit_bf16(std::move(a_buf)), emit_bf16(std::move(b_buf)), p.pad_rank,
-                                           p.out_rows, 1.f, 1.f, 1.f, p.row_offset));
+                                           p.out_rows, 1.f, 1.f, 1.f, p.row_offset, nullptr, false, p.sigma_min,
+                                           p.sigma_max));
         }
         break;
       }
@@ -549,7 +558,8 @@ std::vector<Factors> emit_planned(const Stack& stack, const std::vector<PlannedI
         const __nv_bfloat16* w2 =
             !e.t1.empty() ? emit_view(map, e.t1, e.r2, e.c2, false) : emit_bf16(build_kron_w2(map, e));
         out.push_back(Factors::make_kron(w1, w2, e.r1, e.c1, e.r2, e.c2, p.swap_kron_halves, p.scale, p.alpha_scale,
-                                         p.strength, p.row_offset, dora_ptr, p.dora_input_axis));
+                                         p.strength, p.row_offset, dora_ptr, p.dora_input_axis, p.sigma_min,
+                                         p.sigma_max));
         break;
       }
       case AdapterKind::loha: {
@@ -562,13 +572,14 @@ std::vector<Factors> emit_planned(const Stack& stack, const std::vector<PlannedI
                          : emit_bf16(build_loha_wa(map, e.t2, e.t5, p.out_rows, p.loha_r2, e.swap_up_halves));
         const __nv_bfloat16* w2_b = emit_view(map, e.t3, p.loha_r2, p.in_cols, false);
         out.push_back(Factors::make_loha(w1_a, w1_b, w2_a, w2_b, p.loha_r1, p.loha_r2, p.out_rows, p.scale,
-                                         p.alpha_scale, p.strength, p.row_offset, dora_ptr, p.dora_input_axis));
+                                         p.alpha_scale, p.strength, p.row_offset, dora_ptr, p.dora_input_axis,
+                                         p.sigma_min, p.sigma_max));
         break;
       }
       case AdapterKind::diff: {
         const __nv_bfloat16* delta = emit_view(map, e.t0, p.out_rows, p.in_cols, e.swap_up_halves);
         out.push_back(Factors::make_diff(delta, p.out_rows, p.scale, p.strength, p.row_offset, dora_ptr,
-                                         p.dora_input_axis));
+                                         p.dora_input_axis, p.sigma_min, p.sigma_max));
         break;
       }
     }
@@ -588,6 +599,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
   std::unordered_map<std::string, const Linear*> by_key;
   by_key.reserve(linears.size() * 5);
   stack.impl->linear_by_bare.reserve(linears.size());
+  int max_block = -1;
   for (const Linear& lin : stack.impl->linears) {
     const std::string bare_str(strip_prefixes(lin.key));
     const std::string under = dot_to_under(bare_str);
@@ -597,15 +609,25 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     by_key.emplace("lora_unet_" + under, &lin);
     by_key.emplace("lycoris_" + under, &lin);
     by_key.emplace("lora_transformer_" + under, &lin);
+    max_block = std::max(max_block, infer_block_index(lin));
   }
 
-  for (std::size_t file_idx = 0; file_idx < files.size(); ++file_idx) {
-    const File& file = files[file_idx];
+  for (std::size_t file_idx = 0; file_idx < stack.files.size(); ++file_idx) {
+    File& file = stack.files[file_idx];
     if (!std::isfinite(file.strength)) throw std::runtime_error(file.path.string() + ": non-finite LoRA strength");
+    if (!std::isfinite(file.sigma_min) || !std::isfinite(file.sigma_max) || file.sigma_min < 0.f ||
+        file.sigma_max > 1.f || file.sigma_min > file.sigma_max)
+      throw std::runtime_error(file.path.string() + ": sigma range must satisfy 0 <= min <= max <= 1");
+    if (file.sigma_min == 0.f) file.sigma_min = 0.f;
+    if (file.sigma_max == 0.f) file.sigma_max = 0.f;
+    if (file.has_sigma_gate() && file.apply == Apply::fold)
+      throw std::runtime_error(file.path.string() +
+                               ": sigma gating requires :branch (cannot combine :sigma=<lo>..<hi> with :fold)");
     const Safetensors& map = stack.maps.emplace_back(file.path);
     const std::optional<double> meta_alpha = detail::metadata_alpha(map, file.path);
     FileStats& st = stack.stats[file_idx];
     bool claimed_by_policy = false;
+    std::size_t filtered_by_blocks = 0;
 
     std::unordered_map<std::string, StemGroup> groups;
     std::vector<std::string> stem_order;
@@ -701,6 +723,22 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
         continue;
       }
 
+      if (file.blocks.active) {
+        const int blk = infer_block_index(lin);
+        if (blk < 0 || !file.blocks.contains(blk)) {
+          ++filtered_by_blocks;
+          continue;
+        }
+      }
+      if (file.apply == Apply::branch && file.has_sigma_gate() &&
+          (lin.branch == BranchKind::shadow_fold || lin.step_invariant)) {
+        const char* kind_label = (lin.branch == BranchKind::shadow_fold) ? "shadow-folded" : "step-invariant";
+        const std::string block_hint =
+            max_block >= 0 ? (":blocks=0.." + std::to_string(max_block)) : std::string(":blocks=...");
+        throw std::runtime_error(file.path.string() + ": sigma-gated :branch LoRA cannot target " + kind_label +
+                                 " linear '" + lin.key + "'; restrict to transformer blocks with " + block_hint);
+      }
+
       std::optional<double> tensor_alpha;
       if (!g.peft_alpha.empty()) tensor_alpha = detail::read_alpha_checked(map, file.path, g.peft_alpha);
       else if (g.has(KeyRole::alpha)) tensor_alpha = detail::read_alpha_checked(map, file.path, g.at(KeyRole::alpha));
@@ -720,7 +758,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
 
       if (family_count == 1) {
         Entry e{.file_idx = file_idx, .row_offset = g.target.row_offset, .in_cols = lin.cols,
-                .swap_up_halves = g.target.swap_up_halves, .strength = file.strength};
+                .swap_up_halves = g.target.swap_up_halves, .strength = file.strength,
+                .sigma_min = file.sigma_min, .sigma_max = file.sigma_max};
         if (has_lora) parse_lora_entry(where, map, g, lin, tensor_alpha, meta_alpha, file.strength, e);
         else if (has_kron) parse_kron_entry(where, map, g, lin, tensor_alpha, file.strength, e);
         else if (has_loha) {
@@ -769,6 +808,11 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     }
 
     if (st.matched_adapters == 0 && !claimed_by_policy) {
+      if (filtered_by_blocks > 0) {
+        throw std::runtime_error(file.path.string() + ": 0 adapter tensors matched after :blocks=" +
+                                 format_block_mask(file.blocks) + " (filtered " + std::to_string(filtered_by_blocks) +
+                                 " adapter(s))");
+      }
       if (policy.unmatched_hint) {
         for (const std::string& name : map.names()) {
           if (const std::string_view hint = policy.unmatched_hint(policy.ctx, name); !hint.empty())
@@ -779,6 +823,15 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
                                std::to_string(st.skipped_tensors) + " tensors" +
                                (st.skipped_samples.empty() ? "" : (", e.g. " + join_samples(st.skipped_samples))) +
                                "); check model architecture");
+    }
+    if (file.blocks.active && st.matched_adapters > 0 && max_block >= 0) {
+      for (int idx = max_block + 1; idx < BlockMask::k_max_blocks; ++idx) {
+        if (file.blocks.contains(idx)) {
+          warn("lora", std::format("{}: :blocks={} includes block indices above model max {} (ignored)",
+                                   file.path.filename().string(), format_block_mask(file.blocks), max_block));
+          break;
+        }
+      }
     }
     if (st.matched_adapters > 0 && st.skipped_tensors > 0) {
       const std::uint64_t total_p = st.matched_params + st.skipped_params;

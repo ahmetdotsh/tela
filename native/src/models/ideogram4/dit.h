@@ -88,6 +88,7 @@ struct WarmShapeKey {
   int linear_chunk_rows = 0;
   linear::Format format = linear::Format::bf16;
   bool use_fp8_attn = false;
+  std::uint64_t branch_active_hash = 0;
 
   bool operator==(const WarmShapeKey&) const = default;
 };
@@ -173,13 +174,20 @@ class Ideogram4Dit {
   std::size_t graph_cache_size() const noexcept { return graph_cache_.entries.size(); }
 
  private:
+  enum class BranchEval : std::uint8_t { at_sigma, all_on, gated_off };
+
   vram::RingPlan plan_ring(std::size_t vram_budget_bytes, std::size_t peer_vram_bytes, int l_total) const;
   void ensure_restored(cudaStream_t stream);
   void ensure_scratch(std::size_t bytes);
   void refresh_weights_hash() noexcept;
+  std::uint64_t hash_sigma_branches(float sigma) const noexcept;
+  bool int8_fast_hw_eligible(int l_total) const noexcept;
+  std::size_t measure_body_scratch();
+  void record_step_fusions(float sigma) const;
   void run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident,
-                     void (*on_block)(void* ctx, int block, int total), void* on_block_ctx);
-  void run_body(const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident, cudaStream_t stream,
+                     BranchEval eval_mode, float sigma, void (*on_block)(void* ctx, int block, int total),
+                     void* on_block_ctx);
+  void run_body(const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident, float sigma, cudaStream_t stream,
                 void (*on_block)(void* ctx, int block, int total), void* on_block_ctx);
 
   int device_ = 0;
@@ -195,6 +203,7 @@ class Ideogram4Dit {
   Arena fixed_arena_;
   Arena branch_arena_;
   std::vector<std::vector<lora::Factors>> branch_tables_;
+  std::vector<lora::Factors> branch_sigma_buf_;
   FixedWeights fixed_{};
 
   Heap heap_;
@@ -217,7 +226,9 @@ class Ideogram4Dit {
   __nv_bfloat16* final_silu_all_dev_ = nullptr;
   __nv_bfloat16* adaln_slot_dev_ = nullptr;
   __nv_bfloat16* final_silu_slot_dev_ = nullptr;
+  std::vector<float> prepared_sigmas_;
   int prepared_steps_ = 0;
+  bool body_scratch_dirty_ = true;
 
   Arena scratch_;
   model::GraphCache<GraphKey, std::monostate, 4, WarmShapeKey, 16> graph_cache_;

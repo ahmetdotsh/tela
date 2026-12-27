@@ -24,7 +24,7 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
                            LiteCaPass* liteca = nullptr);
 
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention,
-                                        bool log_disable = false);
+                                        bool log_disable = false, bool has_sigma_lora = false);
 
 struct PinSpan {
   int begin = 0;

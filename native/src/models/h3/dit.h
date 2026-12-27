@@ -316,6 +316,7 @@ struct Model {
   int resident_blocks = block_count;
   int branch_resident_blocks = block_count;
   std::vector<lora::Factors> branch_rebase_buf;
+  std::vector<lora::Factors> branch_sigma_buf;
   Progress* progress = nullptr;
   hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
@@ -426,9 +427,9 @@ Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new
 
 void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
                const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-               const layout::Layout* h3_layout = nullptr);
+               const layout::Layout* h3_layout = nullptr, float sigma = -1.f);
 void run_block(Model& model, const plan::Position& at, const Modulation& mod, const plan::Settings& attention,
-               __nv_bfloat16* h, cudaStream_t stream, const layout::Layout* h3_layout = nullptr);
+               __nv_bfloat16* h, cudaStream_t stream, const layout::Layout* h3_layout = nullptr, float sigma = -1.f);
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
               float* denoised, cudaStream_t stream, const StepView* view = nullptr);

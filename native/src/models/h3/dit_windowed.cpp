@@ -1,4 +1,5 @@
 #include "models/h3/dit_sampler_internal.h"
+#include "models/h3/dit_graph.h"
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -725,7 +726,18 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
   detail::StepHistory hist{b.res_prev, b.res_prev2};
   const bool defer = !wp.has_step_x0();
   if (defer) marks[0].record(stream);
+  const bool has_sigma_branch = has_sigma_gated_branch(model);
+  std::uint64_t prev_branch_hash =
+      (has_sigma_branch && !ctx.evals.empty()) ? hash_active_branches(model, ctx.evals[0].sigma) : 0;
   auto eval_stage = [&](int eidx, const EvalPoint& ev, const float* x_src) {
+    if (has_sigma_branch) {
+      const std::uint64_t cur_hash = hash_active_branches(model, ev.sigma);
+      if (cur_hash != prev_branch_hash) {
+        model.buffers.qkv_stats_valid.fill(false);
+        if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+        prev_branch_hash = cur_hash;
+      }
+    }
     wp.active_unit = int(wi) * ctx.seq_evals + eidx;
     std::unique_ptr<plan::ReblockCache> detached;
     if (win_can_reblock && eidx == ctx.seq_evals - 1 && model.plan.reblock_cache &&
@@ -1044,8 +1056,25 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     x_mid_audio.resize(ctx.total_a_floats);
   }
 
+  const bool has_sigma_branch = has_sigma_gated_branch(model);
+  const int init_idx = ctx.seq_evals > 0 ? (ctx.seq_evals - 1) : 0;
+  std::uint64_t prev_branch_hash =
+      (has_sigma_branch && init_idx < ctx.eval_count)
+          ? hash_active_branches(model, ctx.evals[std::size_t(init_idx)].sigma)
+          : 0;
+
   auto eval_joint_stage = [&](int eidx, const EvalPoint& ev, const std::vector<float>& src_v,
                               const std::vector<float>& src_a, double& seam_sum, double& seam_max, int& seam_pairs) {
+    if (has_sigma_branch) {
+      const std::uint64_t cur_hash = hash_active_branches(model, ev.sigma);
+      if (cur_hash != prev_branch_hash) {
+        model.buffers.qkv_stats_valid.fill(false);
+        for (auto& valid : qkv_bank.valid) valid.fill(false);
+        for (auto& rc : restore_reblock.per_win)
+          if (rc) rc->invalidate(stream);
+        prev_branch_hash = cur_hash;
+      }
+    }
     std::fill(acc_video.begin(), acc_video.end(), 0.f);
     std::fill(w_video.begin(), w_video.end(), 0.f);
     if (!ctx.audio_forced && ctx.total_a_floats > 0) {

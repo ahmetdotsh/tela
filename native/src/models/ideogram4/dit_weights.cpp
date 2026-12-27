@@ -56,24 +56,25 @@ std::string layer_prefix(const ArchConfig& arch, int idx) {
 std::vector<lora::Linear> build_lora_linears(const ArchConfig& arch) {
   std::vector<lora::Linear> out;
   out.reserve(static_cast<std::size_t>(arch.num_layers) * 5u + 8u);
-  auto add = [&](std::string key, int rows, int cols, bool has_bias) {
-    out.push_back(lora::Linear{std::move(key), rows, cols, rows, lora::BranchKind::kernel, has_bias});
+  auto add = [&](std::string key, int rows, int cols, bool has_bias, int block = -1, bool step_invariant = false) {
+    out.push_back(
+        lora::Linear{std::move(key), rows, cols, rows, lora::BranchKind::kernel, has_bias, 0, block, step_invariant});
   };
   add("input_proj", arch.emb_dim, arch.in_channels, true);
-  if (arch.has_ref_cond) add("ref_latent_proj", arch.emb_dim, arch.ref_in_channels, true);
-  add("llm_cond_proj", arch.emb_dim, arch.llm_features_dim, true);
-  add("t_embedding.mlp_in", arch.emb_dim, arch.emb_dim, true);
-  add("t_embedding.mlp_out", arch.emb_dim, arch.emb_dim, true);
-  add("adaln_proj", arch.adaln_dim, arch.emb_dim, true);
+  if (arch.has_ref_cond) add("ref_latent_proj", arch.emb_dim, arch.ref_in_channels, true, -1, true);
+  add("llm_cond_proj", arch.emb_dim, arch.llm_features_dim, true, -1, true);
+  add("t_embedding.mlp_in", arch.emb_dim, arch.emb_dim, true, -1, true);
+  add("t_embedding.mlp_out", arch.emb_dim, arch.emb_dim, true, -1, true);
+  add("adaln_proj", arch.adaln_dim, arch.emb_dim, true, -1, true);
   add("final_layer.adaln_modulation", arch.emb_dim, arch.adaln_dim, true);
   add("final_layer.linear", arch.in_channels, arch.emb_dim, true);
   for (int i = 0; i < arch.num_layers; ++i) {
     const std::string p = "layers." + std::to_string(i) + ".";
-    add(p + "adaln_modulation", 4 * arch.emb_dim, arch.adaln_dim, true);
-    add(p + "attention.qkv", 3 * arch.emb_dim, arch.emb_dim, false);
-    add(p + "attention.o", arch.emb_dim, arch.emb_dim, false);
-    add(p + "feed_forward.w13", 2 * arch.intermediate_size, arch.emb_dim, false);
-    add(p + "feed_forward.w2", arch.emb_dim, arch.intermediate_size, false);
+    add(p + "adaln_modulation", 4 * arch.emb_dim, arch.adaln_dim, true, i);
+    add(p + "attention.qkv", 3 * arch.emb_dim, arch.emb_dim, false, i);
+    add(p + "attention.o", arch.emb_dim, arch.emb_dim, false, i);
+    add(p + "feed_forward.w13", 2 * arch.intermediate_size, arch.emb_dim, false, i);
+    add(p + "feed_forward.w2", arch.emb_dim, arch.intermediate_size, false, i);
   }
   return out;
 }
@@ -418,7 +419,8 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
       for (const std::string& key : branch_keys) {
         off = round_up(off, k_align);
         const std::size_t bytes = lora::factor_bytes(*stack_ptr, lora::Apply::branch, key);
-        branch_tables_.push_back(lora::read_factors(*stack_ptr, lora::Apply::branch, key, branch_arena_.at(off), stream));
+        branch_tables_.push_back(
+            lora::read_factors(*stack_ptr, lora::Apply::branch, key, branch_arena_.at(off), stream));
         off += bytes;
       }
     }
@@ -560,6 +562,16 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     blk_bytes_list[static_cast<std::size_t>(i)] = blk.bytes;
     max_blk_bytes = std::max(max_blk_bytes, blk.bytes);
   }
+
+  std::size_t max_sigma_factors = std::max(
+      {fixed_.input_proj.branch.size(), fixed_.final_adaln.branch.size(), fixed_.final_linear.branch.size()});
+  for (const BlockLayout& blk : blocks_) {
+    max_sigma_factors = std::max({max_sigma_factors, blk.adaln_modulation.branch.size(),
+                                  blk.qkv.branch.size() + blk.o.branch.size(),
+                                  blk.w13.branch.size() + blk.w2.branch.size()});
+  }
+  branch_sigma_buf_.clear();
+  branch_sigma_buf_.reserve(max_sigma_factors);
 
   const vram::RingPlan rplan = plan_ring(vram_budget_bytes, peer_vram_bytes, 0);
   resident_blocks_ = std::clamp(rplan.resident_layers, 0, arch_.num_layers);
@@ -757,6 +769,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
                                    ring_slots_, ring_pieces_);
 
   loaded_ = true;
+  body_scratch_dirty_ = true;
   refresh_weights_hash();
   committed = true;
 }
@@ -789,6 +802,7 @@ void Ideogram4Dit::set_resident(int new_resident, cudaStream_t stream, int ring_
     ring_slots_ = 0;
   }
   parked_ = false;
+  body_scratch_dirty_ = true;
   refresh_weights_hash();
 }
 

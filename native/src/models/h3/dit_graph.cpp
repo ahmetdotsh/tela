@@ -57,7 +57,7 @@ void mix_basis(FnvHash& h, const basis::Factors& f) noexcept {
   h.mix_f32(f.scale);
 }
 
-std::uint64_t hash_weights(const Model& model) {
+std::uint64_t hash_weights(const Model& model, float sigma) {
   FnvHash h;
   h.mix(static_cast<std::uint64_t>(model.heap.base_address()));
   h.mix(static_cast<std::uint64_t>(model.heap.mapped()));
@@ -114,11 +114,7 @@ std::uint64_t hash_weights(const Model& model) {
     h.mix_ptr(blk.adaln_bias);
     h.mix_ptr(blk.base_adaln);
     h.mix_ptr(blk.base_adaln_bias);
-    for (int j = 0; j < 4; ++j) {
-      h.mix_ptr(blk.branch[j].data());
-      h.mix(static_cast<std::uint64_t>(blk.branch[j].size()));
-      for (const lora::Factors& f : blk.branch[j]) h.mix(lora::hash(f));
-    }
+    for (int slot = 0; slot < 4; ++slot) lora::mix_active_hash(h.value, blk.branch[slot], sigma);
   }
   return h.value;
 }
@@ -130,15 +126,15 @@ int current_graph_device(const Model& model) {
   return dev;
 }
 
-WarmShapeKey make_warm_shape_key(const Model& model, int rows, bool liteca_accum) {
+WarmShapeKey make_warm_shape_key(const Model& model, int rows, bool liteca_accum, float sigma) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
-  return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
-          b.swiglu_quant, liteca_accum, p.weights, p.linear, p.dense, p.sparse};
+  return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk, b.swiglu_quant, liteca_accum,
+          p.weights, p.linear, p.dense, p.sparse, hash_active_branches(model, sigma)};
 }
 
-GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream,
-                        const LiteCaPass* liteca) {
+GraphKey make_graph_key(const Model& model, const layout::Layout& layout, float sigma, bool has_lagged,
+                        cudaStream_t stream, const LiteCaPass* liteca) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {
@@ -182,7 +178,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,
       .liteca_accum_ptr = (liteca && liteca->cache) ? liteca->cache->accum_ptr() : 0,
       .liteca_active_hash = (liteca && liteca->cache) ? liteca->cache->graph_hash() : 0,
-      .weights_hash = hash_weights(model),
+      .weights_hash = hash_weights(model, sigma),
   };
 }
 
@@ -211,6 +207,23 @@ bool all_qkv_stats_valid(const Buffers& b) {
   return true;
 }
 
+}
+
+bool has_sigma_gated_branch(const Model& model) noexcept {
+  for (const Block& blk : model.weights.blocks) {
+    for (int slot = 0; slot < 4; ++slot) {
+      if (lora::any_sigma_gated(blk.branch[slot])) return true;
+    }
+  }
+  return false;
+}
+
+std::uint64_t hash_active_branches(const Model& model, float sigma) noexcept {
+  std::uint64_t active_hash = lora::k_active_hash_seed;
+  for (const Block& blk : model.weights.blocks) {
+    for (int slot = 0; slot < 4; ++slot) lora::mix_active_hash(active_hash, blk.branch[slot], sigma);
+  }
+  return active_hash;
 }
 
 void DitGraphCache::evict_branch(int cfg_branch) noexcept {
@@ -288,7 +301,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   if (!model.graph_cache) model.graph_cache = std::make_unique<DitGraphCache>();
   DitGraphCache& cache = *model.graph_cache;
   Buffers& b = model.buffers;
-  const WarmShapeKey shape = make_warm_shape_key(model, layout.rows, liteca != nullptr);
+  const WarmShapeKey shape = make_warm_shape_key(model, layout.rows, liteca != nullptr, sigma);
   const bool chunked_qkv = b.qkv_chunk > 0 && linear::is_quantized(model.profile.precision.weights);
   const bool has_lagged = chunked_qkv && all_qkv_stats_valid(b);
 
@@ -299,7 +312,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
     return;
   }
 
-  const GraphKey key = make_graph_key(model, layout, has_lagged, stream, liteca);
+  const GraphKey key = make_graph_key(model, layout, sigma, has_lagged, stream, liteca);
   const bool cached = cache.contains(key);
   if (!cached) {
     if (!cache.is_warmed(shape)) {

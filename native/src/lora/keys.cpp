@@ -168,7 +168,7 @@ Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noex
 }
 
 std::uint64_t hash(const Factors& f) noexcept {
-  std::uint64_t h = 14695981039346656037ull;
+  std::uint64_t h = k_active_hash_seed;
   auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
   auto mix_ptr = [&](const void* p) { mix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p))); };
   mix(static_cast<std::uint64_t>(f.kind));
@@ -176,6 +176,8 @@ std::uint64_t hash(const Factors& f) noexcept {
   mix((std::uint64_t(std::bit_cast<std::uint32_t>(f.scale)) << 32) |
       std::uint64_t(std::bit_cast<std::uint32_t>(f.alpha_scale)));
   mix((std::uint64_t(std::bit_cast<std::uint32_t>(f.strength)) << 1) | std::uint64_t(f.dora_input_axis));
+  mix((std::uint64_t(std::bit_cast<std::uint32_t>(f.sigma_min)) << 32) |
+      std::uint64_t(std::bit_cast<std::uint32_t>(f.sigma_max)));
   mix_ptr(f.dora_scale);
   switch (f.kind) {
     case AdapterKind::lora:
@@ -202,6 +204,17 @@ std::uint64_t hash(const Factors& f) noexcept {
       break;
   }
   return h;
+}
+
+void mix_active_hash(std::uint64_t& h, std::span<const Factors> factors, float sigma) noexcept {
+  auto mix = [&](std::uint64_t value) noexcept { h = (h ^ value) * 1099511628211ull; };
+  std::uint64_t active_count = 0;
+  for (const Factors& factor : factors) {
+    if (sigma >= 0.f && !active_at_sigma(factor, sigma)) continue;
+    ++active_count;
+    mix(hash(factor));
+  }
+  mix(active_count);
 }
 
 bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, std::vector<Factors>& dst) {
@@ -233,6 +246,75 @@ bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, s
     dst.push_back(sf);
   }
   return true;
+}
+
+int infer_block_index(const Linear& lin) noexcept {
+  if (lin.block >= 0) return lin.block;
+  if (lin.step_invariant || lin.branch == BranchKind::shadow_fold) return -1;
+  const std::string_view bare = strip_prefixes(lin.key);
+  std::string_view rest;
+  if (bare.starts_with("blocks.")) rest = bare.substr(7);
+  else if (bare.starts_with("layers.")) rest = bare.substr(7);
+  else return -1;
+  std::size_t end = 0;
+  while (end < rest.size() && rest[end] >= '0' && rest[end] <= '9') ++end;
+  if (end == 0 || end >= rest.size() || rest[end] != '.') return -1;
+  int idx = 0;
+  for (std::size_t i = 0; i < end; ++i) {
+    idx = idx * 10 + (rest[i] - '0');
+    if (idx >= BlockMask::k_max_blocks) return -1;
+  }
+  return idx;
+}
+
+std::string format_block_mask(const BlockMask& mask) {
+  if (!mask.active) return {};
+  std::string out;
+  int b = 0;
+  while (b < BlockMask::k_max_blocks) {
+    if (!mask.contains(b)) {
+      ++b;
+      continue;
+    }
+    const int lo = b;
+    while (b + 1 < BlockMask::k_max_blocks && mask.contains(b + 1)) ++b;
+    if (!out.empty()) out.push_back(',');
+    out += std::to_string(lo);
+    if (b > lo) out += ".." + std::to_string(b);
+    ++b;
+  }
+  return out;
+}
+
+void append_sigma_breakpoints(std::span<const Factors> factors, std::vector<float>& out) {
+  for (const Factors& factor : factors) {
+    if (!has_sigma_gate(factor)) continue;
+    out.push_back(factor.sigma_min);
+    out.push_back(factor.sigma_max);
+  }
+}
+
+std::vector<float> sigma_regime_probes(std::vector<float> breakpoints) {
+  if (breakpoints.empty()) return {};
+  breakpoints.push_back(0.f);
+  breakpoints.push_back(1.f);
+  std::sort(breakpoints.begin(), breakpoints.end());
+  constexpr float k_merge_eps = 1e-6f;
+  std::vector<float> unique;
+  unique.reserve(breakpoints.size());
+  for (float point : breakpoints) {
+    if (unique.empty() || point - unique.back() > k_merge_eps) unique.push_back(point);
+  }
+  std::vector<float> probes;
+  probes.reserve(unique.size() * 2);
+  for (std::size_t idx = 0; idx < unique.size(); ++idx) {
+    probes.push_back(unique[idx]);
+    if (idx + 1 < unique.size()) {
+      const float mid = 0.5f * (unique[idx] + unique[idx + 1]);
+      if (mid > unique[idx] && mid < unique[idx + 1]) probes.push_back(mid);
+    }
+  }
+  return probes;
 }
 
 }

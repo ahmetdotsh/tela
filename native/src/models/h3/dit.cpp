@@ -41,11 +41,14 @@ constexpr float k_audio_pin = 1.f;
 constexpr int k_mask_levels = 32;
 constexpr std::size_t k_row_mod_threshold = 16;
 
-void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix) {
-  out.push_back({prefix + "attn.qkv_proj", 3 * k_inner, hidden});
-  out.push_back({prefix + "attn.out_proj", hidden, k_inner});
-  out.push_back({prefix + "mlp.fc1", 2 * ffn, hidden});
-  out.push_back({prefix + "mlp.fc2", hidden, ffn});
+void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix, int block = -1,
+                       bool step_invariant = false) {
+  out.push_back(
+      {prefix + "attn.qkv_proj", 3 * k_inner, hidden, 0, lora::BranchKind::kernel, false, 0, block, step_invariant});
+  out.push_back(
+      {prefix + "attn.out_proj", hidden, k_inner, 0, lora::BranchKind::kernel, false, 0, block, step_invariant});
+  out.push_back({prefix + "mlp.fc1", 2 * ffn, hidden, 0, lora::BranchKind::kernel, false, 0, block, step_invariant});
+  out.push_back({prefix + "mlp.fc2", hidden, ffn, 0, lora::BranchKind::kernel, false, 0, block, step_invariant});
 }
 
 void require_audio_stream(bool available) {
@@ -475,7 +478,7 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
                     const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
-                    LiteCaPass* liteca = nullptr);
+                    float sigma = -1.f, LiteCaPass* liteca = nullptr);
 
 void run_dit_blocks_eager(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
                           float sigma, const Modulation& mod, const plan::Settings& attention, bool allow_block_progress,
@@ -523,10 +526,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
         }
       }
     } else if (block < model.resident_blocks) {
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, sigma, liteca);
     } else if (linear_2slot) {
       const int p_base = (block - model.resident_blocks) * 4;
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, sigma, liteca);
     } else {
       auto guard = ring->lease(block - model.resident_blocks);
       Block local =
@@ -538,7 +541,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
         for (int j = 0; j < 4; ++j)
           local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
       }
-      run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
+      run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, sigma, liteca);
     }
     if (control)
       controlnet::inject(model, request, block, at, mod, layout, stream, control_ring ? &*control_ring : nullptr);
@@ -735,72 +738,90 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     const Block& blk = w.blocks[i];
     const linear::Format blk_fmt = blk.qkv.codes ? blk.format : format;
     const linear::Path blk_path = path_for(blk_fmt, lin_path);
-    scoped(ac, [&] {
-      const nn::Linear qkv_lin =
-          make_linear(sized_weight(blk.qkv, 3 * k_inner, hidden), blk_fmt, blk_path, blk.branch[0]);
-      if (out.qkv_chunk > 0) {
-        const int len = std::min(out.qkv_chunk, rows);
-        if (out.head_groups == 1) {
-          ac.alloc_ws(out.attn_ws);
-          qkv_lin.forward_slice(ac, ada, h_full, 0, len, ac.alloc<__nv_bfloat16>(len, 3 * k_inner));
-        } else {
-          const int g_dim = g_heads * head_dim;
-          const bool can_hoist = qkv_lin.format != linear::Format::nvfp4 &&
-                                 (qkv_lin.format != linear::Format::int4 || (out.qkv_chunk % 8) == 0);
-          const bool hoist_mid = can_hoist && qkv_lin.format == linear::Format::int8 &&
-                                 lora::can_share_down(qkv_lin.branch, qkv_lin.in_features(), qkv_lin.out_features());
-          if (can_hoist) {
-            nn::CodedTensor xq_full{};
-            if (hoist_mid) {
-              auto xq_ws = ac.alloc_ws(
-                  nn::detail::coded_bytes_for(qkv_lin.format, qkv_lin.path, linear::Input::plain, rows, hidden, qkv_lin.w));
-              ac.alloc_ws(lora::down_packed_bytes(qkv_lin.branch, rows));
-              {
-                auto ns = ac.scope();
-                xq_full = qkv_lin.quantize_norm_into(ac, ada, h_full, 0, rows, xq_ws);
-                xq_full.plain = {};
-              }
-            } else {
-              xq_full = qkv_lin.quantize_norm(ac, ada, h_full, 0, rows);
-            }
-            auto gs = ac.scope();
+    auto measure_block_regime = [&](std::span<const lora::Factors> qkv_branch, std::span<const lora::Factors> out_branch,
+                                    std::span<const lora::Factors> fc1_branch,
+                                    std::span<const lora::Factors> fc2_branch) {
+      scoped(ac, [&] {
+        const nn::Linear qkv_lin = make_linear(sized_weight(blk.qkv, 3 * k_inner, hidden), blk_fmt, blk_path, qkv_branch);
+        if (out.qkv_chunk > 0) {
+          const int len = std::min(out.qkv_chunk, rows);
+          if (out.head_groups == 1) {
             ac.alloc_ws(out.attn_ws);
-            QkvGroup::measure(ac, qkv_lin, xq_full.slice(0, len), g_dim, hoist_mid);
+            qkv_lin.forward_slice(ac, ada, h_full, 0, len, ac.alloc<__nv_bfloat16>(len, 3 * k_inner));
           } else {
-            ac.alloc_ws(out.attn_ws);
-            const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, ada, h_full, 0, len);
-            QkvGroup::measure(ac, qkv_lin, xq, g_dim);
+            const int g_dim = g_heads * head_dim;
+            const bool can_hoist = qkv_lin.format != linear::Format::nvfp4 &&
+                                   (qkv_lin.format != linear::Format::int4 || (out.qkv_chunk % 8) == 0);
+            const bool hoist_mid = can_hoist && qkv_lin.format == linear::Format::int8 &&
+                                   lora::can_share_down(qkv_lin.branch, qkv_lin.in_features(), qkv_lin.out_features());
+            if (can_hoist) {
+              nn::CodedTensor xq_full{};
+              if (hoist_mid) {
+                auto xq_ws = ac.alloc_ws(nn::detail::coded_bytes_for(qkv_lin.format, qkv_lin.path, linear::Input::plain,
+                                                                     rows, hidden, qkv_lin.w));
+                ac.alloc_ws(lora::down_packed_bytes(qkv_lin.branch, rows));
+                {
+                  auto ns = ac.scope();
+                  xq_full = qkv_lin.quantize_norm_into(ac, ada, h_full, 0, rows, xq_ws);
+                  xq_full.plain = {};
+                }
+              } else {
+                xq_full = qkv_lin.quantize_norm(ac, ada, h_full, 0, rows);
+              }
+              auto gs = ac.scope();
+              ac.alloc_ws(out.attn_ws);
+              QkvGroup::measure(ac, qkv_lin, xq_full.slice(0, len), g_dim, hoist_mid);
+            } else {
+              ac.alloc_ws(out.attn_ws);
+              const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, ada, h_full, 0, len);
+              QkvGroup::measure(ac, qkv_lin, xq, g_dim);
+            }
           }
+        } else {
+          qkv_lin.forward(ac, ada, h_full, ac.alloc<__nv_bfloat16>(rows, 3 * k_inner));
+          ac.alloc_ws(out.attn_ws);
         }
-      } else {
-        qkv_lin.forward(ac, ada, h_full, ac.alloc<__nv_bfloat16>(rows, 3 * k_inner));
-        ac.alloc_ws(out.attn_ws);
-      }
-    });
-    scoped(oc, [&] {
-      const nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), blk_fmt, blk_path, blk.branch[1]);
-      if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
-      else out_lin.forward(oc, attn_full, h_full);
-    });
-    const nn::Mlp mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), blk_fmt,
-                                 blk_path, blk.branch[2], blk.branch[3], out.swiglu_chunk, out.swiglu_quant);
-    auto measure_mlp = [&](const nn::MlpHooks& hooks) {
-      scoped(mc, [&] {
-        if (fuse_gate) mlp.add_to(mc, ada, gate, hooks);
-        else mlp.forward(mc, ada, h_full, h_full, hooks);
       });
-    };
-    measure_mlp(nn::MlpHooks{.tap_fc1_slot = 2});
-    if (model.ref_lora != nullptr && ref_rows > 0) {
-      const bool has_fc1 = model.ref_lora->has_fc1(i);
-      const bool has_fc2 = model.ref_lora->has_fc2(i);
-      if (has_fc1 || has_fc2) {
-        measure_mlp(nn::MlpHooks{.tap_fc1_slot = 2,
-                                 .post_fc1_pre_act = has_fc1 ? dummy_post : nullptr,
-                                 .post_fc2 = has_fc2 ? dummy_post : nullptr,
-                                 .post_begin = 0,
-                                 .post_end = rows});
+      scoped(oc, [&] {
+        const nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), blk_fmt, blk_path, out_branch);
+        if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
+        else out_lin.forward(oc, attn_full, h_full);
+      });
+      const nn::Mlp mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), blk_fmt,
+                                   blk_path, fc1_branch, fc2_branch, out.swiglu_chunk, out.swiglu_quant);
+      auto measure_mlp = [&](const nn::MlpHooks& hooks) {
+        scoped(mc, [&] {
+          if (fuse_gate) mlp.add_to(mc, ada, gate, hooks);
+          else mlp.forward(mc, ada, h_full, h_full, hooks);
+        });
+      };
+      measure_mlp(nn::MlpHooks{.tap_fc1_slot = 2});
+      if (model.ref_lora != nullptr && ref_rows > 0) {
+        const bool has_fc1 = model.ref_lora->has_fc1(i);
+        const bool has_fc2 = model.ref_lora->has_fc2(i);
+        if (has_fc1 || has_fc2) {
+          measure_mlp(nn::MlpHooks{.tap_fc1_slot = 2,
+                                   .post_fc1_pre_act = has_fc1 ? dummy_post : nullptr,
+                                   .post_fc2 = has_fc2 ? dummy_post : nullptr,
+                                   .post_begin = 0,
+                                   .post_end = rows});
+        }
       }
+    };
+
+    measure_block_regime(blk.branch[0], blk.branch[1], blk.branch[2], blk.branch[3]);
+    std::vector<float> breakpoints;
+    for (int slot = 0; slot < 4; ++slot) lora::append_sigma_breakpoints(blk.branch[slot], breakpoints);
+    if (!breakpoints.empty()) {
+      std::vector<lora::Factors> qkv_buf, out_buf, fc1_buf, fc2_buf;
+      auto measure_at = [&](float probe_sigma) {
+        measure_block_regime(lora::filter_sigma(blk.branch[0], probe_sigma, qkv_buf),
+                             lora::filter_sigma(blk.branch[1], probe_sigma, out_buf),
+                             lora::filter_sigma(blk.branch[2], probe_sigma, fc1_buf),
+                             lora::filter_sigma(blk.branch[3], probe_sigma, fc2_buf));
+      };
+      measure_at(-2.f);
+      for (float probe_sigma : lora::sigma_regime_probes(std::move(breakpoints))) measure_at(probe_sigma);
     }
   }
 
@@ -826,37 +847,40 @@ H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
   h.all.reserve(264);
   h.block_gemms_begin = 0;
   for (int block = 0; block < block_count; ++block)
-    add_block_linears(h.all, "diffusion_model.blocks." + std::to_string(block) + ".");
+    add_block_linears(h.all, "diffusion_model.blocks." + std::to_string(block) + ".", block);
   h.block_gemms_count = h.all.size() - h.block_gemms_begin;
 
   h.block_adalns_begin = h.all.size();
   for (int block = 0; block < block_count; ++block) {
     h.all.push_back({"diffusion_model.blocks." + std::to_string(block) + ".adaln_proj.linear",
-                     6 * modalities * hidden, curve_dim, 0, lora::BranchKind::shadow_fold, true, k_time_out_dim});
+                     6 * modalities * hidden, curve_dim, 0, lora::BranchKind::shadow_fold, true, k_time_out_dim, -1,
+                     true});
   }
   h.block_adalns_count = h.all.size() - h.block_adalns_begin;
 
   h.refiner_gemms_begin = h.all.size();
   for (int block = 0; block < refiner_block_count; ++block)
-    add_block_linears(h.all, "diffusion_model.token_refiner.blocks." + std::to_string(block) + ".");
+    add_block_linears(h.all, "diffusion_model.token_refiner.blocks." + std::to_string(block) + ".", -1, true);
   h.refiner_gemms_count = h.all.size() - h.refiner_gemms_begin;
 
   h.condition_idx = h.all.size();
-  h.all.push_back({"diffusion_model.condition_proj", hidden, text_dim, 0, lora::BranchKind::kernel, true});
+  h.all.push_back({"diffusion_model.condition_proj", hidden, text_dim, 0, lora::BranchKind::kernel, true, 0, -1, true});
 
   h.head_io_begin = h.all.size();
-  h.all.push_back({"diffusion_model.video_patch_proj", hidden, video_in, 0, lora::BranchKind::shadow_fold, true});
+  h.all.push_back(
+      {"diffusion_model.video_patch_proj", hidden, video_in, 0, lora::BranchKind::shadow_fold, true, 0, -1, true});
   if (has_audio)
-    h.all.push_back({"diffusion_model.audio_patch_proj", hidden, audio_in, 0, lora::BranchKind::shadow_fold, true});
+    h.all.push_back(
+        {"diffusion_model.audio_patch_proj", hidden, audio_in, 0, lora::BranchKind::shadow_fold, true, 0, -1, true});
   h.all.push_back({"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
-                   lora::BranchKind::shadow_fold, true, k_time_out_dim});
+                   lora::BranchKind::shadow_fold, true, k_time_out_dim, -1, true});
   const int v_steps = std::max(1, pdd_steps);
   h.all.push_back({"diffusion_model.final_layer.video_out", v_steps * video_in, hidden, video_in,
-                   lora::BranchKind::shadow_fold, true});
+                   lora::BranchKind::shadow_fold, true, 0, -1, true});
   if (has_audio) {
     const int a_steps = std::max(1, pdd_audio_steps);
     h.all.push_back({"diffusion_model.final_layer.audio_out", a_steps * audio_in, hidden, audio_in,
-                     lora::BranchKind::shadow_fold, true});
+                     lora::BranchKind::shadow_fold, true, 0, -1, true});
   }
   h.head_io_count = h.all.size() - h.head_io_begin;
   return h;
@@ -1040,7 +1064,8 @@ namespace {
 
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base, LiteCaPass* liteca) {
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
+                    float sigma, LiteCaPass* liteca) {
   Buffers& b = model.buffers;
   const Weights& w = model.weights;
   const gpu::Precision& precision = model.profile.precision;
@@ -1113,7 +1138,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const nn::Tap block_tap = htap.tap(at.block * 4);
   RefPostCtx ref_post{model.ref_lora.get(), &ref_blk, &norm1, h, b.ref_branch_scratch};
 
-  const nn::Linear qkv_lin = make_linear(block.qkv, blk_fmt, blk_path, block.branch[0]);
+  auto active_branch = [&](std::span<const lora::Factors> branch) -> std::span<const lora::Factors> {
+    return sigma >= 0.f ? lora::filter_sigma(branch, sigma, model.branch_sigma_buf) : branch;
+  };
+  const nn::Linear qkv_lin = make_linear(block.qkv, blk_fmt, blk_path, active_branch(block.branch[0]));
   const nn::LinearHooks qkv_hooks{.tap_slot = 0, .post = ref_active ? &post_ref_qkv : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
                                   .post_needs_input = false};
@@ -1139,7 +1167,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       model.branch_rebase_buf.clear();
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
-    const nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
+    const nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, active_branch(block.branch[1]));
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
@@ -1164,8 +1192,11 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       bind_slot(2, block.fc1, block_in.fc1, g23.first, 0);
       bind_slot(3, block.fc2, block_in.fc2, g23.second, 0);
     }
-    const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, blk_fmt, blk_path, block.branch[2],
-                                 block.branch[3], b.swiglu_chunk, b.swiglu_quant);
+    const auto [fc1_branch, fc2_branch] =
+        sigma >= 0.f ? lora::filter_sigma_pair(block.branch[2], block.branch[3], sigma, model.branch_sigma_buf)
+                     : std::pair{block.branch[2], block.branch[3]};
+    const nn::Mlp mlp =
+        make_mlp(block.fc1, block.fc2, blk_fmt, blk_path, fc1_branch, fc2_branch, b.swiglu_chunk, b.swiglu_quant);
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
                                  .post_fc1_pre_act = (ref_active && ref_blk.fc1.out_rows > 0) ? &post_ref_fc1 : nullptr,
                                  .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
@@ -1191,13 +1222,13 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
 
 void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
                const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-               const layout::Layout* h3_layout) {
-  run_block_impl(model, block, at, mod, attention, h, stream, h3_layout, nullptr, 0);
+               const layout::Layout* h3_layout, float sigma) {
+  run_block_impl(model, block, at, mod, attention, h, stream, h3_layout, nullptr, 0, sigma);
 }
 
 void run_block(Model& model, const plan::Position& at, const Modulation& mod, const plan::Settings& attention,
-               __nv_bfloat16* h, cudaStream_t stream, const layout::Layout* h3_layout) {
-  run_block(model, model.weights.blocks[at.block], at, mod, attention, h, stream, h3_layout);
+               __nv_bfloat16* h, cudaStream_t stream, const layout::Layout* h3_layout, float sigma) {
+  run_block(model, model.weights.blocks[at.block], at, mod, attention, h, stream, h3_layout, sigma);
 }
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
