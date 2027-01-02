@@ -1237,6 +1237,6 @@ int main() {
     test_skip_in_cols_fullwidth_adaln(scratch.dir, cases);
     test_sigma_and_block_gating(scratch.dir, cases);
     test_concurrent_open_tsan(scratch.dir);
-    require(cases == 71, "expected 71 CPU matrix cases, ran " + std::to_string(cases));
+    require(cases == 72, "expected 72 CPU matrix cases, ran " + std::to_string(cases));
   });
 }
