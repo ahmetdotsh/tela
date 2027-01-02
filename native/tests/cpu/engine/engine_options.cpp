@@ -113,29 +113,7 @@ const engine::Family* find_h3_family() {
 }
 
 
-void run() {
-  const engine::Family* h3_fam = find_h3_family();
-  require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family registered with validate");
-  const auto* residency = engine::find_option("refiner-residency", h3_fam);
-  require(residency && residency->kind == engine::OptionKind::text && residency->http == engine::HttpMode::deny,
-          "H3 refiner placement is a local load option");
-  const auto host = parse_eng({"refiner-residency=host"});
-  require(model::parse(host).force_host_refiner && !model::parse(parse_eng({"reset=on"}, host)).force_host_refiner,
-          "engine reset restores automatic refiner placement");
-  const auto* av_lam_opt = engine::find_option("av-lambda", h3_fam);
-  require(av_lam_opt && av_lam_opt->kind == engine::OptionKind::number && av_lam_opt->http == engine::HttpMode::deny,
-          "H3 av-lambda is a local quant option");
-  const auto* keep_i8_opt = engine::find_option("keep-int8-blocks", h3_fam);
-  require(keep_i8_opt && keep_i8_opt->kind == engine::OptionKind::text && keep_i8_opt->http == engine::HttpMode::deny,
-          "H3 keep-int8-blocks is a local quant option");
-  const auto qopts = parse_eng({"av-lambda=0.4", "keep-int8-blocks=0,1,48,49"});
-  const auto qparsed = model::parse(qopts);
-  const auto qreset = model::parse(parse_eng({"reset=on"}, qopts));
-  require(qparsed.av_lambda.has_value() && std::fabs(*qparsed.av_lambda - 0.4f) < 1e-6f &&
-              qparsed.keep_int8_blocks_mask ==
-                  ((std::uint64_t(1) << 0) | (std::uint64_t(1) << 1) | (std::uint64_t(1) << 48) | (std::uint64_t(1) << 49)) &&
-              !qreset.av_lambda.has_value() && qreset.keep_int8_blocks_mask == 0,
-          "engine reset restores av-lambda and keep-int8-blocks");
+TEST_NOINLINE void test_temporal_align(const engine::Family* h3_fam) {
   const auto* temporal_align_opt = engine::find_option("temporal-align", h3_fam);
   require(temporal_align_opt && temporal_align_opt->kind == engine::OptionKind::text &&
               temporal_align_opt->http == engine::HttpMode::allow,
@@ -236,6 +214,32 @@ void run() {
               !model::parse(off_facefix).pack.temporal_align.active() &&
               model::parse(clear_facefix).pack.temporal_align.is_clock(),
           "temporal-align rejects --facefix upfront for both clock and redistribute and clears cleanly");
+}
+
+TEST_NOINLINE void run() {
+  const engine::Family* h3_fam = find_h3_family();
+  require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family registered with validate");
+  const auto* residency = engine::find_option("refiner-residency", h3_fam);
+  require(residency && residency->kind == engine::OptionKind::text && residency->http == engine::HttpMode::deny,
+          "H3 refiner placement is a local load option");
+  const auto host = parse_eng({"refiner-residency=host"});
+  require(model::parse(host).force_host_refiner && !model::parse(parse_eng({"reset=on"}, host)).force_host_refiner,
+          "engine reset restores automatic refiner placement");
+  const auto* av_lam_opt = engine::find_option("av-lambda", h3_fam);
+  require(av_lam_opt && av_lam_opt->kind == engine::OptionKind::number && av_lam_opt->http == engine::HttpMode::deny,
+          "H3 av-lambda is a local quant option");
+  const auto* keep_i8_opt = engine::find_option("keep-int8-blocks", h3_fam);
+  require(keep_i8_opt && keep_i8_opt->kind == engine::OptionKind::text && keep_i8_opt->http == engine::HttpMode::deny,
+          "H3 keep-int8-blocks is a local quant option");
+  const auto qopts = parse_eng({"av-lambda=0.4", "keep-int8-blocks=0,1,48,49"});
+  const auto qparsed = model::parse(qopts);
+  const auto qreset = model::parse(parse_eng({"reset=on"}, qopts));
+  require(qparsed.av_lambda.has_value() && std::fabs(*qparsed.av_lambda - 0.4f) < 1e-6f &&
+              qparsed.keep_int8_blocks_mask ==
+                  ((std::uint64_t(1) << 0) | (std::uint64_t(1) << 1) | (std::uint64_t(1) << 48) | (std::uint64_t(1) << 49)) &&
+              !qreset.av_lambda.has_value() && qreset.keep_int8_blocks_mask == 0,
+          "engine reset restores av-lambda and keep-int8-blocks");
+  test_temporal_align(h3_fam);
 
   const engine::Options univ = parse_eng({
       "checkpoint=model.safetensors",
