@@ -136,6 +136,106 @@ void run() {
                   ((std::uint64_t(1) << 0) | (std::uint64_t(1) << 1) | (std::uint64_t(1) << 48) | (std::uint64_t(1) << 49)) &&
               !qreset.av_lambda.has_value() && qreset.keep_int8_blocks_mask == 0,
           "engine reset restores av-lambda and keep-int8-blocks");
+  const auto* temporal_align_opt = engine::find_option("temporal-align", h3_fam);
+  require(temporal_align_opt && temporal_align_opt->kind == engine::OptionKind::text &&
+              temporal_align_opt->http == engine::HttpMode::allow,
+          "H3 temporal-align registered for CLI and HTTP");
+  const auto* temporal_align_mask_opt = engine::find_option("temporal-align-mask", h3_fam);
+  const auto* edit_mask_opt = engine::find_option_by_role(engine::OptionRole::edit_mask, h3_fam);
+  require(temporal_align_mask_opt && temporal_align_mask_opt->kind == engine::OptionKind::media_input &&
+              temporal_align_mask_opt->http == engine::HttpMode::upload_only &&
+              temporal_align_mask_opt->role == engine::OptionRole::none &&
+              edit_mask_opt && edit_mask_opt->key == "mask",
+          "H3 temporal-align-mask registered as upload_only media_input without hijacking edit_mask");
+
+  const auto temporal_align_clock = parse_eng({"temporal-align=clock"});
+  const auto temporal_align_on = model::parse(parse_eng({"temporal-align=on"}));
+  const auto temporal_align_red = model::parse(parse_eng({"temporal-align=redistribute"}));
+  require(model::parse(temporal_align_clock).pack.temporal_align.is_clock() &&
+              temporal_align_on.pack.temporal_align.is_redistribute() &&
+              temporal_align_red.pack.temporal_align.is_redistribute() &&
+              temporal_align_red.pack.temporal_align.mass == model::TemporalAlignSpec::k_default_mass &&
+              temporal_align_red.pack.temporal_align.strength == model::TemporalAlignSpec::k_default_strength &&
+              temporal_align_red.pack.temporal_align.cap == model::TemporalAlignSpec::k_default_cap &&
+              temporal_align_red.pack.temporal_align.window_s == model::TemporalAlignSpec::k_default_window_s &&
+              !temporal_align_red.pack.temporal_align.inside_mass.has_value() &&
+              temporal_align_red.pack.temporal_align.effective_inside_mass() ==
+                  model::TemporalAlignSpec::k_default_inside_mass &&
+              !model::parse(parse_eng({"temporal-align=off"})).pack.temporal_align.active() &&
+              !model::parse(parse_eng({"temporal-align=none"})).pack.temporal_align.active() &&
+              !model::parse(parse_eng({"reset=on"}, temporal_align_clock)).pack.temporal_align.active(),
+          "temporal-align parses off/none/clock/on/redistribute with defaults and resets cleanly");
+
+  const auto temporal_align_custom = model::parse(parse_eng({
+      "temporal-align=redistribute:mass=0.6:strength=3.5:cap=12:window=0.15:inside-mass=0.05",
+      "temporal-align-mask=subject.png:invert:grow=4:feather=8",
+  }));
+  require(temporal_align_custom.pack.temporal_align.is_redistribute() &&
+              std::fabs(temporal_align_custom.pack.temporal_align.mass - 0.6f) < 1e-6f &&
+              std::fabs(temporal_align_custom.pack.temporal_align.strength - 3.5f) < 1e-6f &&
+              std::fabs(temporal_align_custom.pack.temporal_align.cap - 12.f) < 1e-6f &&
+              std::fabs(temporal_align_custom.pack.temporal_align.window_s - 0.15f) < 1e-6f &&
+              temporal_align_custom.pack.temporal_align.inside_mass.has_value() &&
+              std::fabs(*temporal_align_custom.pack.temporal_align.inside_mass - 0.05f) < 1e-6f &&
+              temporal_align_custom.temporal_align_mask.path == std::filesystem::path("subject.png") &&
+              temporal_align_custom.temporal_align_mask.invert &&
+              temporal_align_custom.temporal_align_mask.grow_px == 4 &&
+              temporal_align_custom.temporal_align_mask.feather_px == 8,
+          "temporal-align redistribute parses all modifiers and temporal-align-mask MaskSpec");
+  require(check::error_of([&] {
+            (void)model::parse(parse_eng({"temporal-align=redistribute", "save-request=req.safetensors"}));
+          }).find("save-request") != std::string::npos,
+          "temporal-align redistribute rejects --save-request upfront");
+
+  const auto temporal_align_alias = model::parse(parse_eng({
+      "temporal-align=on:inside_mass=0",
+      "temporal-align-mask=mask.mp4",
+  }));
+  require(temporal_align_alias.pack.temporal_align.is_redistribute() &&
+              temporal_align_alias.pack.temporal_align.inside_mass.has_value() &&
+              *temporal_align_alias.pack.temporal_align.inside_mass == 0.f,
+          "temporal-align on accepts modifiers and inside_mass=0");
+
+  for (const char* bad : {
+           "temporal-align=bogus",
+           "temporal-align=off:mass=0.5",
+           "temporal-align=clock:mass=0.5",
+           "temporal-align=redistribute:",
+           "temporal-align=redistribute:mass=0.5:mass=0.6",
+           "temporal-align=redistribute:unknown=1",
+           "temporal-align=redistribute:mass=-0.1",
+           "temporal-align=redistribute:mass=4.1",
+           "temporal-align=redistribute:strength=-1",
+           "temporal-align=redistribute:cap=101",
+           "temporal-align=redistribute:window=-0.1",
+           "temporal-align=redistribute:window=61",
+           "temporal-align=redistribute:inside-mass=-0.1",
+           "temporal-align=redistribute:mass=0.5abc",
+       }) {
+    require(check::error_of([&] { (void)model::parse(parse_eng({bad})); }).find("temporal-align") != std::string::npos,
+            std::string("temporal-align rejects invalid spec: ") + bad);
+  }
+  require(check::error_of([&] { (void)model::parse(parse_eng({"temporal-align-mask=m.png"})); })
+                  .find("temporal-align-mask") != std::string::npos &&
+              check::error_of([&] {
+                (void)model::parse(parse_eng({"temporal-align=clock", "temporal-align-mask=m.png"}));
+              }).find("temporal-align-mask") != std::string::npos,
+          "temporal-align-mask requires --temporal-align redistribute");
+  require(check::error_of([&] { (void)model::parse(parse_eng({"temporal-align=redistribute:inside-mass=0.05"})); })
+                  .find("temporal-align-mask") != std::string::npos,
+          "temporal-align :inside-mass requires --temporal-align-mask");
+
+  const std::array<std::string_view, 2> on_facefix = {"temporal-align=on", "facefix=on"};
+  const std::array<std::string_view, 2> red_facefix = {"temporal-align=redistribute", "facefix=on"};
+  const std::array<std::string_view, 2> off_facefix = {"temporal-align=off", "facefix=on"};
+  const std::array<std::string_view, 3> clear_facefix = {"temporal-align=clock", "facefix=on", "facefix=off"};
+  require(check::error_of([&] { (void)model::parse(parse_eng({"temporal-align=clock", "facefix=on"})); })
+                  .find("facefix") != std::string::npos &&
+              check::error_of([&] { (void)model::parse(on_facefix); }).find("facefix") != std::string::npos &&
+              check::error_of([&] { (void)model::parse(red_facefix); }).find("facefix") != std::string::npos &&
+              !model::parse(off_facefix).pack.temporal_align.active() &&
+              model::parse(clear_facefix).pack.temporal_align.is_clock(),
+          "temporal-align rejects --facefix upfront for both clock and redistribute and clears cleanly");
 
   const engine::Options univ = parse_eng({
       "checkpoint=model.safetensors",
@@ -1422,6 +1522,11 @@ TEST_NOINLINE void test_spectral_trace() {
             std::string(mode) + " + guidance stages is rejected");
     require(checked({mode, "slg=7,8,9"}).find("--slg") != std::string::npos, std::string(mode) + " + slg is rejected");
     require(checked({mode, "remake=on"}).find("remake") != std::string::npos, std::string(mode) + " + remake is rejected");
+    require(checked({mode, "temporal-align=clock"}).find("temporal-align") != std::string::npos &&
+                checked({mode, "temporal-align=on"}).find("temporal-align") != std::string::npos &&
+                checked({mode, "temporal-align=redistribute"}).find("temporal-align") != std::string::npos &&
+                checked({mode, "temporal-align=off"}).empty(),
+            std::string(mode) + " rejects temporal-align clock/on/redistribute and allows off");
     require(checked({mode, "diff-diffusion=on"}).find("diff-diffusion") != std::string::npos,
             std::string(mode) + " + diff-diffusion on is rejected");
     require(checked({mode, "diff-diffusion=auto"}).empty() && checked({mode, "diff-diffusion=off"}).empty(),
